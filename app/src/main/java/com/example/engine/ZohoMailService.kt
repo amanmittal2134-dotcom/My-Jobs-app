@@ -8,6 +8,7 @@ import com.example.data.MailMessage
 import com.example.data.ZohoAuthMode
 import com.example.data.ZohoCredentials
 import com.example.data.ZohoRegion
+import com.example.security.NetworkSecurityValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -28,6 +29,8 @@ import java.net.URLEncoder
 import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -65,6 +68,8 @@ class ZohoMailService {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -717,6 +722,26 @@ class ZohoMailService {
 
     // --- PURE-KOTLIN TLS SMTP / IMAP FALLBACK ---
 
+    private fun createVerifiedTlsSocket(rawHost: String, port: Int, timeoutMs: Int): SSLSocket {
+        val safeHost = NetworkSecurityValidator.validatePublicHost(rawHost).getOrThrow()
+        val socket = SSLSocketFactory.getDefault().createSocket(safeHost, port) as SSLSocket
+        try {
+            socket.soTimeout = timeoutMs
+            val params = socket.sslParameters
+            params.endpointIdentificationAlgorithm = "HTTPS"
+            socket.sslParameters = params
+            socket.startHandshake()
+            val verified = HttpsURLConnection.getDefaultHostnameVerifier().verify(safeHost, socket.session)
+            if (!verified) {
+                throw SSLHandshakeException("TLS certificate hostname mismatch for $safeHost.")
+            }
+            return socket
+        } catch (e: Exception) {
+            runCatching { socket.close() }
+            throw e
+        }
+    }
+
     private fun sendEmailViaSmtp(
         creds: ZohoCredentials,
         toEmail: String,
@@ -729,9 +754,16 @@ class ZohoMailService {
     ): Result<String> {
         val host = creds.smtpHost.ifBlank { creds.regionEnum.defaultSmtpHost }
         val port = if (creds.smtpPort > 0) creds.smtpPort else 465
+        val safeFrom = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(creds.accountEmail)
+        val safeTo = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(toEmail)
+        val safeCc = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(ccEmail)
+        val safeBcc = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(bccEmail)
+        val safeSubject = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(subject)
+        val safeAttachmentName = attachmentFileName?.let {
+            NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(it).replace("\"", "_").replace("\\", "_")
+        }
         return try {
-            val socket = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
-            socket.soTimeout = 20_000
+            val socket = createVerifiedTlsSocket(host, port, 20_000)
             socket.use { s ->
                 val reader = BufferedReader(InputStreamReader(s.inputStream))
                 val writer = BufferedWriter(OutputStreamWriter(s.outputStream))
@@ -755,16 +787,16 @@ class ZohoMailService {
                 readResp() // 220 banner
                 sendCmd("EHLO relaydesk.local")
                 sendCmd("AUTH LOGIN")
-                sendCmd(Base64.encodeToString(creds.accountEmail.toByteArray(), Base64.NO_WRAP))
+                sendCmd(Base64.encodeToString(safeFrom.toByteArray(), Base64.NO_WRAP))
                 val authResp = sendCmd(Base64.encodeToString(creds.appPassword.toByteArray(), Base64.NO_WRAP))
                 if (!authResp.startsWith("235")) {
                     return Result.failure(Exception("Zoho SMTP login failed. Use a Zoho App-Specific Password if 2FA is enabled."))
                 }
-                sendCmd("MAIL FROM:<${creds.accountEmail}>")
-                val allRcpts = listOf(toEmail, ccEmail, bccEmail)
+                sendCmd("MAIL FROM:<$safeFrom>")
+                val allRcpts = listOf(safeTo, safeCc, safeBcc)
                     .flatMap { it.split(",", ";") }
-                    .map { it.trim() }
-                    .filter { '@' in it }
+                    .map { NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(it) }
+                    .filter { '@' in it && ' ' !in it && '<' !in it && '>' !in it }
                 if (allRcpts.isEmpty()) {
                     return Result.failure(Exception("Enter at least one valid recipient email."))
                 }
@@ -776,28 +808,35 @@ class ZohoMailService {
                 }
                 sendCmd("DATA")
 
+                // Dot-stuff SMTP body lines beginning with '.' per RFC 5321
+                val dotStuffedBody = bodyText
+                    .replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                    .split("\n")
+                    .joinToString("\r\n") { line -> if (line.startsWith(".")) ".$line" else line }
+
                 val boundary = "RelayDesk_${UUID.randomUUID().toString().replace("-", "").take(12)}"
                 val mime = buildString {
-                    append("From: <${creds.accountEmail}>\r\n")
-                    append("To: <${toEmail.trim()}>\r\n")
-                    if (ccEmail.isNotBlank()) append("Cc: ${ccEmail.trim()}\r\n")
-                    append("Subject: ${subject.replace("\r", " ").replace("\n", " ")}\r\n")
+                    append("From: <$safeFrom>\r\n")
+                    append("To: <$safeTo>\r\n")
+                    if (safeCc.isNotBlank()) append("Cc: $safeCc\r\n")
+                    append("Subject: $safeSubject\r\n")
                     append("MIME-Version: 1.0\r\n")
-                    if (attachmentPdfBytes != null && attachmentPdfBytes.isNotEmpty() && !attachmentFileName.isNullOrBlank()) {
+                    if (attachmentPdfBytes != null && attachmentPdfBytes.isNotEmpty() && !safeAttachmentName.isNullOrBlank()) {
                         append("Content-Type: multipart/mixed; boundary=\"$boundary\"\r\n\r\n")
                         append("--$boundary\r\n")
                         append("Content-Type: text/plain; charset=\"UTF-8\"\r\n\r\n")
-                        append(bodyText.replace("\n", "\r\n")).append("\r\n\r\n")
+                        append(dotStuffedBody).append("\r\n\r\n")
                         append("--$boundary\r\n")
-                        append("Content-Type: application/pdf; name=\"$attachmentFileName\"\r\n")
+                        append("Content-Type: application/pdf; name=\"$safeAttachmentName\"\r\n")
                         append("Content-Transfer-Encoding: base64\r\n")
-                        append("Content-Disposition: attachment; filename=\"$attachmentFileName\"\r\n\r\n")
+                        append("Content-Disposition: attachment; filename=\"$safeAttachmentName\"\r\n\r\n")
                         val b64 = Base64.encodeToString(attachmentPdfBytes, Base64.CRLF)
                         append(b64).append("\r\n")
                         append("--$boundary--\r\n")
                     } else {
                         append("Content-Type: text/plain; charset=\"UTF-8\"\r\n\r\n")
-                        append(bodyText.replace("\n", "\r\n")).append("\r\n")
+                        append(dotStuffedBody).append("\r\n")
                     }
                     append(".")
                 }
@@ -812,8 +851,8 @@ class ZohoMailService {
         } catch (e: SocketTimeoutException) {
             Result.failure(Exception("Zoho SMTP connection timed out ($host:$port)."))
         } catch (e: Exception) {
-            Log.e(TAG, "SMTP send failed", e)
-            Result.failure(Exception("Zoho SMTP error: ${e.localizedMessage ?: "check host, email, and app password"}"))
+            Log.e(TAG, "SMTP send failed: ${NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "unknown")}")
+            Result.failure(Exception("Zoho SMTP error: ${NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "check host, email, and app password")}"))
         }
     }
 
@@ -821,8 +860,7 @@ class ZohoMailService {
         val host = creds.imapHost.ifBlank { creds.regionEnum.defaultImapHost }
         val port = if (creds.imapPort > 0) creds.imapPort else 993
         return try {
-            val socket = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
-            socket.soTimeout = 15_000
+            val socket = createVerifiedTlsSocket(host, port, 15_000)
             socket.use { s ->
                 val reader = BufferedReader(InputStreamReader(s.inputStream))
                 val writer = BufferedWriter(OutputStreamWriter(s.outputStream))
@@ -843,7 +881,7 @@ class ZohoMailService {
                 else Result.failure(Exception("IMAP login rejected. Enable IMAP in Zoho Mail settings and use an App Password."))
             }
         } catch (e: Exception) {
-            Result.failure(Exception("Could not connect to Zoho IMAP ($host:$port)."))
+            Result.failure(Exception("Could not connect to Zoho IMAP ($host:$port): ${NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "TLS or network error")}"))
         }
     }
 
@@ -851,8 +889,7 @@ class ZohoMailService {
         val host = creds.imapHost.ifBlank { creds.regionEnum.defaultImapHost }
         val port = if (creds.imapPort > 0) creds.imapPort else 993
         return try {
-            val socket = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
-            socket.soTimeout = 20_000
+            val socket = createVerifiedTlsSocket(host, port, 20_000)
             socket.use { s ->
                 val reader = BufferedReader(InputStreamReader(s.inputStream))
                 val writer = BufferedWriter(OutputStreamWriter(s.outputStream))
@@ -936,7 +973,10 @@ class ZohoMailService {
         }
     }
 
-    private fun escapeImap(value: String): String = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    private fun escapeImap(value: String): String =
+        NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(value)
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
 
     private fun safeJson(raw: String): JSONObject? {
         val t = raw.trim()

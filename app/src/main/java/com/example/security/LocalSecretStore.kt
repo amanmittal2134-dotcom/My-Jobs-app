@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.BuildConfig
 import com.example.data.AiProviderProfile
 import com.example.data.ApifyAccount
 import com.example.data.ExtraApiKeys
@@ -17,6 +18,8 @@ import com.example.data.ZohoCredentials
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
@@ -39,11 +42,12 @@ data class LocalSecretBundle(
 
 /**
  * Encrypts all API tokens, AI provider keys, and Zoho Mail credentials locally at rest
- * using Android Keystore AES-256-GCM.
+ * using Android Keystore AES-256-GCM. Persists across app restarts automatically.
  */
 class LocalSecretStore(private val context: Context) {
 
     private val bundleKey = stringPreferencesKey("encrypted_secret_bundle_v1")
+    private val writeMutex = Mutex()
 
     fun observeBundle(): Flow<LocalSecretBundle> =
         context.encryptedSecretsDataStore.data.map { prefs ->
@@ -54,20 +58,40 @@ class LocalSecretStore(private val context: Context) {
     suspend fun getBundle(): LocalSecretBundle = observeBundle().first()
 
     suspend fun saveBundle(bundle: LocalSecretBundle) {
+        writeMutex.withLock {
+            writeBundleLocked(bundle)
+        }
+    }
+
+    /**
+     * Atomically reads, transforms, encrypts, and persists the secret bundle under a Mutex
+     * so concurrent saves (e.g., Zoho + Apify + AI keys) can never overwrite each other.
+     */
+    suspend fun updateBundle(transform: (LocalSecretBundle) -> LocalSecretBundle): LocalSecretBundle {
+        return writeMutex.withLock {
+            val current = getBundle()
+            val updated = transform(current)
+            writeBundleLocked(updated)
+            updated
+        }
+    }
+
+    suspend fun purgeZohoCredentials() {
+        updateBundle { it.copy(zohoCredentials = ZohoCredentials()) }
+    }
+
+    suspend fun clearAllLocalSecrets() {
+        writeMutex.withLock {
+            context.encryptedSecretsDataStore.edit { it.clear() }
+        }
+    }
+
+    private suspend fun writeBundleLocked(bundle: LocalSecretBundle) {
         val json = serializeBundle(bundle)
         val encrypted = encryptString(json)
         context.encryptedSecretsDataStore.edit { prefs ->
             prefs[bundleKey] = encrypted
         }
-    }
-
-    suspend fun purgeZohoCredentials() {
-        val current = getBundle()
-        saveBundle(current.copy(zohoCredentials = ZohoCredentials()))
-    }
-
-    suspend fun clearAllLocalSecrets() {
-        context.encryptedSecretsDataStore.edit { it.clear() }
     }
 
     fun exportPlaintextJson(bundle: LocalSecretBundle): String = serializeBundle(bundle)
@@ -114,7 +138,11 @@ class LocalSecretStore(private val context: Context) {
             val plaintext = String(cipher.doFinal(ciphertext), Charsets.UTF_8)
             deserializeBundle(plaintext)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to decrypt local secret bundle", e)
+            if (BuildConfig.DEBUG) {
+                Log.e(TAG, "Failed to decrypt local secret bundle", e)
+            } else {
+                Log.e(TAG, "Failed to decrypt local secret bundle")
+            }
             LocalSecretBundle()
         }
     }

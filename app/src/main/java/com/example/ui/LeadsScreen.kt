@@ -1,5 +1,8 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -27,13 +30,22 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.WorkOutline
@@ -48,13 +60,11 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,29 +76,51 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.CampaignFormState
 import com.example.data.EmailDiscoverySource
 import com.example.data.JobLead
+import com.example.data.JobSourcePlatform
 import com.example.data.LeadStatus
+import com.example.data.OutreachQueueState
 import com.example.data.ResumeRecord
+import com.example.data.SortOption
+import com.example.engine.ApifyNormalizer
+import com.example.security.NetworkSecurityValidator
 import com.example.ui.theme.LocalDesignTokens
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.RelayCard
+import com.example.ui.theme.RelayTonalButton
 import com.example.ui.theme.SemanticDanger
 import com.example.ui.theme.SemanticInfo
 import com.example.ui.theme.SemanticSuccess
 import com.example.ui.theme.SemanticWarning
+
+private enum class ExperienceBandFilter(val label: String) {
+    ALL("Any Exp"),
+    FRESHER("Fresher / 0-1 yr"),
+    MID("1-3 yrs"),
+    SENIOR("3+ yrs"),
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LeadsScreen(
     leads: List<JobLead>,
     defaultResume: ResumeRecord?,
+    queueState: OutreachQueueState,
+    cooldownMinutes: Int,
+    campaignForm: CampaignFormState,
     isBusy: Boolean,
     isAiBusy: Boolean,
+    onToggleQueuePause: () -> Unit,
+    onLaunchBoardScrape: (JobSourcePlatform) -> Unit,
     onDirectCompanyLookup: (String, String) -> Unit,
     onFindMissingEmails: () -> Unit,
     onLoadLatestRun: () -> Unit,
@@ -100,8 +132,13 @@ fun LeadsScreen(
     onSendLeadEmail: (JobLead, String, String, String, Boolean, (Boolean) -> Unit) -> Unit,
 ) {
     val context = LocalContext.current
-    var selectedSection by remember { mutableIntStateOf(0) } // 0 = Ready, 1 = Careers, 2 = All
+    val tokens = LocalDesignTokens.current
+    // 0 = Auto-Send Mails, 1 = Phone Numbers, 2 = Links & Forms, 3 = All
+    var selectedSection by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
+    var sortOption by remember { mutableStateOf(SortOption.TOP_MATCH) }
+    var experienceFilter by remember { mutableStateOf(ExperienceBandFilter.ALL) }
+    var platformFilter by remember { mutableStateOf<JobSourcePlatform?>(null) }
     var statusFilter by remember { mutableStateOf<LeadStatus?>(null) }
 
     var showDirectLookupDialog by remember { mutableStateOf(false) }
@@ -112,57 +149,107 @@ fun LeadsScreen(
     val readyLeads = remember(leads) {
         leads.filter { it.statusEnum == LeadStatus.READY && it.contactEmail.isNotBlank() }
     }
-    val careerLeads = remember(leads) {
-        leads.filter {
-            (it.statusEnum == LeadStatus.CAREER_PAGE || it.statusEnum == LeadStatus.APPLIED_MANUAL) &&
-                it.careerUrl.isNotBlank()
-        }
+    val phoneLeads = remember(leads) {
+        leads.filter { it.contactPhone.isNotBlank() }
+    }
+    val linkLeads = remember(leads) {
+        leads.filter { it.bestExternalLink.isNotBlank() }
     }
 
-    val visibleLeads = remember(leads, selectedSection, searchQuery, statusFilter) {
+    val visibleLeads = remember(
+        leads,
+        readyLeads,
+        phoneLeads,
+        linkLeads,
+        selectedSection,
+        searchQuery,
+        sortOption,
+        experienceFilter,
+        platformFilter,
+        statusFilter,
+    ) {
         val base = when (selectedSection) {
             0 -> readyLeads
-            1 -> careerLeads
+            1 -> phoneLeads
+            2 -> linkLeads
             else -> if (statusFilter != null) leads.filter { it.statusEnum == statusFilter } else leads
         }
         val q = searchQuery.trim().lowercase()
-        if (q.isBlank()) base else base.filter {
-            q in it.jobTitle.lowercase() ||
-                q in it.companyName.lowercase() ||
-                q in it.contactEmail.lowercase() ||
-                q in it.location.lowercase()
+        val filtered = base.filter { lead ->
+            val matchesQuery = q.isBlank() ||
+                q in lead.jobTitle.lowercase() ||
+                q in lead.companyName.lowercase() ||
+                q in lead.contactEmail.lowercase() ||
+                q in lead.contactPhone.lowercase() ||
+                q in lead.location.lowercase() ||
+                q in lead.bestExternalLink.lowercase()
+            val matchesPlatform = platformFilter == null || lead.platformEnum == platformFilter
+            val matchesExp = matchesExperienceBand(lead, experienceFilter)
+            matchesQuery && matchesPlatform && matchesExp
+        }
+        when (sortOption) {
+            SortOption.TOP_MATCH -> filtered.sortedWith(
+                compareByDescending<JobLead> { it.aiMatchScore }
+                    .thenByDescending { it.createdAt?.toDate()?.time ?: 0L }
+            )
+            SortOption.DATE -> filtered.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+        }
+    }
+
+    fun openSafeUrl(url: String) {
+        if (NetworkSecurityValidator.isSafeBrowserUrl(url)) {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())))
+            }
+        }
+    }
+
+    fun copyToClipboard(label: String, text: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    fun dialPhoneNumber(phone: String) {
+        val sanitized = phone.filter { it.isDigit() || it == '+' }
+        if (sanitized.length >= 7) {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$sanitized")))
+            }
         }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Section Segmented Tabs
-        SingleChoiceSegmentedButtonRow(
+        // 4 Dedicated Sections: Auto-Send Mails · Phone Numbers · Links & Forms · All
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val labels = listOf(
-                "Ready (${readyLeads.size})",
-                "Careers (${careerLeads.size})",
-                "All (${leads.size})",
+            val sectionTabs = listOf(
+                Triple("Auto-Send Mails (${readyLeads.size})", Icons.Default.Email, 0),
+                Triple("Phone Numbers (${phoneLeads.size})", Icons.Default.Phone, 1),
+                Triple("Links & Forms (${linkLeads.size})", Icons.Default.Link, 2),
+                Triple("All (${leads.size})", Icons.Default.WorkOutline, 3),
             )
-            labels.forEachIndexed { idx, label ->
-                SegmentedButton(
+            sectionTabs.forEach { (label, icon, idx) ->
+                FilterChip(
                     selected = selectedSection == idx,
                     onClick = { selectedSection = idx },
-                    shape = SegmentedButtonDefaults.itemShape(idx, labels.size),
+                    shape = tokens.chipShape,
+                    leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(label, maxLines = 1, style = MaterialTheme.typography.labelLarge) },
                     modifier = Modifier.testTag("leads_tab_$idx"),
-                ) {
-                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
-                }
+                )
             }
         }
 
-        // Search input
+        // Job Profile Search input
         OutlinedTextField(
             value = searchQuery,
             onValueChange = { searchQuery = it },
-            placeholder = { Text("Search role, company, email, location...") },
+            placeholder = { Text("Filter by job profile, company, phone, email, or link...") },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
             trailingIcon = {
                 if (searchQuery.isNotBlank()) {
@@ -178,18 +265,66 @@ fun LeadsScreen(
                 .testTag("leads_search_input"),
         )
 
-        // Action Chips Row (Direct Company Lookup, Find Missing Emails, Load Latest Run, Clear Leads)
+        // Filter Strip: Top Matched / Latest + Experience + Platform (Naukri / Indeed / LinkedIn)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SortOption.entries.forEach { opt ->
+                FilterChip(
+                    selected = sortOption == opt,
+                    onClick = { sortOption = opt },
+                    shape = tokens.chipShape,
+                    label = { Text(opt.label) },
+                    modifier = Modifier.testTag("leads_sort_${opt.name.lowercase()}"),
+                )
+            }
+            ExperienceBandFilter.entries.forEach { exp ->
+                FilterChip(
+                    selected = experienceFilter == exp,
+                    onClick = { experienceFilter = exp },
+                    shape = tokens.chipShape,
+                    label = { Text(exp.label) },
+                    modifier = Modifier.testTag("leads_exp_${exp.name.lowercase()}"),
+                )
+            }
+            FilterChip(
+                selected = platformFilter == null,
+                onClick = { platformFilter = null },
+                shape = tokens.chipShape,
+                label = { Text("All Boards") },
+            )
+            listOf(
+                JobSourcePlatform.NAUKRI_JOBS,
+                JobSourcePlatform.INDEED_JOBS,
+                JobSourcePlatform.LINKEDIN_JOBS,
+                JobSourcePlatform.LINKEDIN_POSTS,
+            ).forEach { platform ->
+                FilterChip(
+                    selected = platformFilter == platform,
+                    onClick = { platformFilter = if (platformFilter == platform) null else platform },
+                    shape = tokens.chipShape,
+                    label = { Text(platform.badgeLabel) },
+                )
+            }
+        }
+
+        // Utility Actions Row (Direct Company Lookup, Find Missing Emails, Load Latest Run, Clear Leads)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             AssistChip(
                 onClick = { showDirectLookupDialog = true },
                 enabled = !isBusy,
-                label = { Text("Direct Company Lookup") },
+                label = { Text("Direct Lookup") },
                 leadingIcon = { Icon(Icons.Default.TravelExplore, contentDescription = null, modifier = Modifier.size(16.dp)) },
                 modifier = Modifier.testTag("direct_company_lookup_chip"),
             )
@@ -218,8 +353,8 @@ fun LeadsScreen(
             }
         }
 
-        // Status filter chips on All Scraped tab
-        if (selectedSection == 2) {
+        // Status filter chips on All tab
+        if (selectedSection == 3) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -230,7 +365,7 @@ fun LeadsScreen(
                 FilterChip(
                     selected = statusFilter == null,
                     onClick = { statusFilter = null },
-                    label = { Text("All") },
+                    label = { Text("Any Status") },
                 )
                 LeadStatus.entries.forEach { st ->
                     FilterChip(
@@ -242,34 +377,72 @@ fun LeadsScreen(
             }
         }
 
-        if (visibleLeads.isEmpty()) {
-            EmptyStateCard(
-                icon = Icons.Default.WorkOutline,
-                title = when (selectedSection) {
-                    0 -> "No leads ready to email yet"
-                    1 -> "No career pages discovered yet"
-                    else -> "No scraped leads match this filter"
-                },
-                subtitle = "Launch a campaign from Overview, load your latest Apify run, or use Direct Company Lookup above.",
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                items(visibleLeads, key = { it.id.ifBlank { "${it.jobTitle}_${it.companyName}" } }) { lead ->
+        // Scrollable Section Body
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // Section 0 Header: Auto-Send Mails Queue Controller
+            if (selectedSection == 0) {
+                item(key = "auto_send_queue_header") {
+                    AutoSendQueueBannerCard(
+                        queueState = queueState,
+                        readyCount = readyLeads.size,
+                        cooldownMinutes = cooldownMinutes,
+                        onTogglePauseResume = onToggleQueuePause,
+                    )
+                }
+            }
+
+            // Section 2 Header: Direct Naukri & Indeed Job Links + One-Tap Scrape Card
+            if (selectedSection == 2) {
+                item(key = "naukri_indeed_direct_links") {
+                    NaukriIndeedLinksCard(
+                        form = campaignForm,
+                        activeSort = sortOption,
+                        isBusy = isBusy,
+                        onOpenUrl = ::openSafeUrl,
+                        onCopyUrl = ::copyToClipboard,
+                        onScrapeBoard = onLaunchBoardScrape,
+                    )
+                }
+            }
+
+            if (visibleLeads.isEmpty()) {
+                item(key = "empty_section_state") {
+                    EmptyStateCard(
+                        icon = when (selectedSection) {
+                            0 -> Icons.Default.Email
+                            1 -> Icons.Default.Phone
+                            2 -> Icons.Default.Link
+                            else -> Icons.Default.WorkOutline
+                        },
+                        title = when (selectedSection) {
+                            0 -> "No leads ready to auto-send yet"
+                            1 -> "No recruiter phone numbers scraped yet"
+                            2 -> "No external forms, forums, or career links yet"
+                            else -> "No scraped leads match these filters"
+                        },
+                        subtitle = when (selectedSection) {
+                            0 -> "Launch a Naukri, Indeed, or LinkedIn campaign to collect recruiter emails and start auto-sending."
+                            1 -> "Phone and WhatsApp numbers found inside job posts & descriptions appear here automatically for 1-tap calling."
+                            2 -> "Use the live Naukri & Indeed links above or scrape jobs to gather Google Forms, forums, and company career links."
+                            else -> "Adjust your Job Profile, Experience, or Board filters, or run a fresh scrape."
+                        },
+                    )
+                }
+            } else {
+                items(visibleLeads, key = { it.id.ifBlank { "${it.jobTitle}_${it.companyName}_${it.contactPhone}" } }) { lead ->
                     LeadCard(
                         lead = lead,
-                        isCareerTab = selectedSection == 1,
+                        sectionIndex = selectedSection,
                         onInspect = { inspectingLead = lead },
                         onSendNow = { sendingLead = lead },
                         onSkip = { onSkipLead(lead.id) },
-                        onOpenCareerPage = { url ->
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                            }
-                        },
+                        onDialPhone = { phone -> dialPhoneNumber(phone) },
+                        onCopyText = { label, value -> copyToClipboard(label, value) },
+                        onOpenExternalUrl = { url -> openSafeUrl(url) },
                         onToggleManualApplied = { onToggleManualApplied(lead) },
                         onSaveInlineCompany = { comp -> onUpdateCompanyName(lead.id, comp) },
                     )
@@ -312,9 +485,8 @@ fun LeadsScreen(
         ModalBottomSheet(onDismissRequest = { inspectingLead = null }) {
             LeadDetailSheetContent(
                 lead = lead,
-                onOpenUrl = { url ->
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                },
+                onOpenUrl = ::openSafeUrl,
+                onDialPhone = ::dialPhoneNumber,
                 onPrepareSend = {
                     inspectingLead = null
                     sendingLead = lead
@@ -340,21 +512,251 @@ fun LeadsScreen(
     }
 }
 
+private fun matchesExperienceBand(lead: JobLead, band: ExperienceBandFilter): Boolean {
+    if (band == ExperienceBandFilter.ALL) return true
+    val text = "${lead.experience} ${lead.jobTitle}".lowercase()
+    val years = Regex("""(\d+)""").find(lead.experience)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    return when (band) {
+        ExperienceBandFilter.ALL -> true
+        ExperienceBandFilter.FRESHER -> "fresher" in text || "intern" in text || "entry" in text || (years != null && years <= 1)
+        ExperienceBandFilter.MID -> (years != null && years in 1..3) || "1-2" in text || "1-3" in text || "2-3" in text
+        ExperienceBandFilter.SENIOR -> (years != null && years >= 3) || "senior" in text || "lead" in text || "staff" in text
+    }
+}
+
+@Composable
+private fun AutoSendQueueBannerCard(
+    queueState: OutreachQueueState,
+    readyCount: Int,
+    cooldownMinutes: Int,
+    onTogglePauseResume: () -> Unit,
+) {
+    val tokens = LocalDesignTokens.current
+    val minutes = queueState.remainingCooldownSeconds / 60
+    val seconds = queueState.remainingCooldownSeconds % 60
+    val formattedTimer = "%02d:%02d".format(minutes, seconds)
+
+    RelayCard(
+        highlighted = queueState.active && !queueState.paused,
+        verticalSpacing = 8.dp,
+        modifier = Modifier.testTag("leads_auto_send_banner"),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Schedule,
+                    contentDescription = "Auto-send queue",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Column {
+                    Text(
+                        text = "Auto-Send Mails Queue (${cooldownMinutes}m spacing)",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                        text = if (queueState.active) {
+                            if (queueState.paused) "Paused · $readyCount ready" else "Next mail in $formattedTimer · ${queueState.nextLeadCompany}"
+                        } else {
+                            "$readyCount ready leads · AI tailors + attaches PDF resume"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            RelayTonalButton(
+                onClick = onTogglePauseResume,
+                modifier = Modifier.testTag("leads_queue_toggle_button"),
+            ) {
+                Icon(
+                    imageVector = if (queueState.active && !queueState.paused) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    when {
+                        !queueState.active -> "Auto-Send"
+                        queueState.paused -> "Resume"
+                        else -> "Pause"
+                    }
+                )
+            }
+        }
+        if (queueState.remainingCooldownSeconds > 0) {
+            val totalSecs = (cooldownMinutes * 60).coerceAtLeast(1)
+            val progress = 1f - (queueState.remainingCooldownSeconds.toFloat() / totalSecs.toFloat())
+            LinearProgressIndicator(
+                progress = { progress.coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(tokens.chipShape),
+            )
+        }
+    }
+}
+
+@Composable
+private fun NaukriIndeedLinksCard(
+    form: CampaignFormState,
+    activeSort: SortOption,
+    isBusy: Boolean,
+    onOpenUrl: (String) -> Unit,
+    onCopyUrl: (String, String) -> Unit,
+    onScrapeBoard: (JobSourcePlatform) -> Unit,
+) {
+    val profile = form.jobTitles.ifBlank { "UI/UX Designer" }
+    val location = form.location.ifBlank { "India" }
+    val experience = form.experienceLevel.ifBlank { "1-2 years" }
+    val naukriUrl = remember(profile, location, experience, activeSort) {
+        ApifyNormalizer.buildNaukriSearchUrl(profile, location, experience, activeSort)
+    }
+    val indeedUrl = remember(profile, location, activeSort) {
+        ApifyNormalizer.buildIndeedSearchUrl(profile, location, activeSort)
+    }
+
+    RelayCard(
+        verticalSpacing = 10.dp,
+        modifier = Modifier.testTag("naukri_indeed_links_card"),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Live Naukri & Indeed Job Links",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "$profile · $location · $experience · ${activeSort.label} · ${form.scrapeLimit} scrape cap",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        // Naukri Row
+        DirectBoardLinkRow(
+            boardName = "Naukri Jobs",
+            url = naukriUrl,
+            isBusy = isBusy,
+            openTag = "open_naukri_link_button",
+            scrapeTag = "scrape_naukri_button",
+            onOpen = { onOpenUrl(naukriUrl) },
+            onCopy = { onCopyUrl("Naukri Jobs URL", naukriUrl) },
+            onScrape = { onScrapeBoard(JobSourcePlatform.NAUKRI_JOBS) },
+        )
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        // Indeed Row
+        DirectBoardLinkRow(
+            boardName = "Indeed Jobs",
+            url = indeedUrl,
+            isBusy = isBusy,
+            openTag = "open_indeed_link_button",
+            scrapeTag = "scrape_indeed_button",
+            onOpen = { onOpenUrl(indeedUrl) },
+            onCopy = { onCopyUrl("Indeed Jobs URL", indeedUrl) },
+            onScrape = { onScrapeBoard(JobSourcePlatform.INDEED_JOBS) },
+        )
+    }
+}
+
+@Composable
+private fun DirectBoardLinkRow(
+    boardName: String,
+    url: String,
+    isBusy: Boolean,
+    openTag: String,
+    scrapeTag: String,
+    onOpen: () -> Unit,
+    onCopy: () -> Unit,
+    onScrape: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(boardName, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = url,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onCopy) {
+                Icon(Icons.Default.ContentCopy, contentDescription = "Copy $boardName link", modifier = Modifier.size(18.dp))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onOpen,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag(openTag),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Open Link", maxLines = 1)
+            }
+            FilledTonalButton(
+                onClick = onScrape,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag(scrapeTag),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(if (isBusy) "Scraping..." else "Scrape $boardName", maxLines = 1)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LeadCard(
     lead: JobLead,
-    isCareerTab: Boolean,
+    sectionIndex: Int,
     onInspect: () -> Unit,
     onSendNow: () -> Unit,
     onSkip: () -> Unit,
-    onOpenCareerPage: (String) -> Unit,
+    onDialPhone: (String) -> Unit,
+    onCopyText: (String, String) -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
     onToggleManualApplied: () -> Unit,
     onSaveInlineCompany: (String) -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
     var editingCompany by remember(lead.id) { mutableStateOf(false) }
     var inlineCompany by remember(lead.id, lead.companyName) { mutableStateOf(lead.companyName) }
+    val bestLink = lead.bestExternalLink
+    val linkKind = remember(bestLink) { if (bestLink.isNotBlank()) ApifyNormalizer.classifyLinkKind(bestLink) else "" }
 
     Surface(
         onClick = onInspect,
@@ -371,7 +773,7 @@ private fun LeadCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Top badge row: Source Platform + Email Discovery Method + Status
+            // Top badge row: Source Platform + AI Match Score + Link Kind / Email Discovery + Status
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -381,7 +783,25 @@ private fun LeadCard(
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
-                if (lead.emailSourceEnum != EmailDiscoverySource.NONE) {
+                if (lead.aiMatchScore > 0) {
+                    val scoreColor = when {
+                        lead.aiMatchScore >= 75 -> SemanticSuccess
+                        lead.aiMatchScore >= 50 -> SemanticInfo
+                        else -> SemanticWarning
+                    }
+                    BadgePill(
+                        text = "${lead.aiMatchScore}% Match",
+                        containerColor = scoreColor.copy(alpha = 0.14f),
+                        contentColor = scoreColor,
+                    )
+                }
+                if (sectionIndex == 2 && linkKind.isNotBlank()) {
+                    BadgePill(
+                        text = linkKind,
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                } else if (lead.emailSourceEnum != EmailDiscoverySource.NONE) {
                     BadgePill(
                         text = lead.emailSourceEnum.label,
                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
@@ -460,11 +880,34 @@ private fun LeadCard(
                 }
             }
 
+            // Contact Email / Phone / External Link Highlights
             if (lead.contactEmail.isNotBlank()) {
                 Text(
                     text = lead.contactEmail,
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            if (lead.contactPhone.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Default.Phone, contentDescription = null, tint = SemanticSuccess, modifier = Modifier.size(15.dp))
+                    Text(
+                        text = lead.contactPhone,
+                        style = MaterialTheme.typography.labelLarge.copy(fontFamily = MonoFontFamily),
+                        color = SemanticSuccess,
+                    )
+                }
+            }
+            if (sectionIndex == 2 && bestLink.isNotBlank()) {
+                Text(
+                    text = bestLink,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
@@ -489,56 +932,114 @@ private fun LeadCard(
                 }
             }
 
-            // Action Buttons Row
-            if (isCareerTab || (lead.contactEmail.isBlank() && lead.careerUrl.isNotBlank())) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { onOpenCareerPage(lead.careerUrl) },
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            // Section-Specific Action Buttons
+            when {
+                sectionIndex == 1 && lead.contactPhone.isNotBlank() -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Open Career Page", maxLines = 1)
-                    }
-                    val applied = lead.statusEnum == LeadStatus.APPLIED_MANUAL
-                    FilledTonalButton(
-                        onClick = onToggleManualApplied,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (applied) Icons.Default.Check else Icons.Default.Language,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (applied) "Applied" else "Mark Applied")
+                        Button(
+                            onClick = { onDialPhone(lead.contactPhone) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("call_phone_button_${lead.id}"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Call / Dial")
+                        }
+                        FilledTonalButton(
+                            onClick = { onCopyText("Recruiter Phone", lead.contactPhone) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy")
+                        }
                     }
                 }
-            } else if (lead.contactEmail.isNotBlank() && lead.statusEnum == LeadStatus.READY) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = onSendNow,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("send_now_button_${lead.id}"),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                sectionIndex == 2 && bestLink.isNotBlank() -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Send Now")
+                        Button(
+                            onClick = { onOpenExternalUrl(bestLink) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open $linkKind", maxLines = 1)
+                        }
+                        IconButton(onClick = { onCopyText(linkKind, bestLink) }) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy link", modifier = Modifier.size(18.dp))
+                        }
+                        val applied = lead.statusEnum == LeadStatus.APPLIED_MANUAL
+                        FilledTonalButton(
+                            onClick = onToggleManualApplied,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (applied) Icons.Default.Check else Icons.Default.Language,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (applied) "Applied" else "Mark")
+                        }
                     }
-                    OutlinedButton(
-                        onClick = onSkip,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                }
+                lead.contactEmail.isNotBlank() && lead.statusEnum == LeadStatus.READY -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Skip")
+                        Button(
+                            onClick = onSendNow,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("send_now_button_${lead.id}"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Send Now")
+                        }
+                        OutlinedButton(
+                            onClick = onSkip,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        ) {
+                            Text("Skip")
+                        }
+                    }
+                }
+                bestLink.isNotBlank() -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { onOpenExternalUrl(bestLink) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open $linkKind", maxLines = 1)
+                        }
+                        if (lead.contactPhone.isNotBlank()) {
+                            FilledTonalButton(
+                                onClick = { onDialPhone(lead.contactPhone) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Call")
+                            }
+                        }
                     }
                 }
             }
@@ -604,6 +1105,7 @@ private fun DirectCompanyLookupDialog(
 private fun LeadDetailSheetContent(
     lead: JobLead,
     onOpenUrl: (String) -> Unit,
+    onDialPhone: (String) -> Unit,
     onPrepareSend: () -> Unit,
 ) {
     Column(
@@ -615,14 +1117,34 @@ private fun LeadDetailSheetContent(
     ) {
         Text(text = lead.jobTitle, style = MaterialTheme.typography.headlineSmall)
         Text(
-            text = "${lead.companyName.ifBlank { "Company TBD" }} · ${lead.location.ifBlank { "Location not listed" }}",
+            text = buildString {
+                append(lead.companyName.ifBlank { "Company TBD" })
+                append(" · ")
+                append(lead.location.ifBlank { "Location not listed" })
+                if (lead.experience.isNotBlank()) append(" · ${lead.experience}")
+                if (lead.aiMatchScore > 0) append(" · ${lead.aiMatchScore}% AI Match")
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (lead.contactEmail.isNotBlank()) {
             Text(
-                text = "Contact: ${lead.contactName.ifBlank { "HR / Recruiter" }} <${lead.contactEmail}> (${lead.emailSourceEnum.label})",
+                text = "Email: ${lead.contactName.ifBlank { "HR / Recruiter" }} <${lead.contactEmail}> (${lead.emailSourceEnum.label})",
                 style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        if (lead.contactPhone.isNotBlank()) {
+            Text(
+                text = "Phone: ${lead.contactPhone}",
+                style = MaterialTheme.typography.titleSmall,
+                color = SemanticSuccess,
+            )
+        }
+        if (lead.bestExternalLink.isNotBlank()) {
+            Text(
+                text = "${ApifyNormalizer.classifyLinkKind(lead.bestExternalLink)}: ${lead.bestExternalLink}",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary,
             )
         }
@@ -635,12 +1157,20 @@ private fun LeadDetailSheetContent(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (lead.jobUrl.isNotBlank()) {
+            if (lead.bestExternalLink.isNotBlank()) {
                 OutlinedButton(
-                    onClick = { onOpenUrl(lead.jobUrl) },
+                    onClick = { onOpenUrl(lead.bestExternalLink) },
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Open Posting")
+                    Text("Open Link")
+                }
+            }
+            if (lead.contactPhone.isNotBlank()) {
+                FilledTonalButton(
+                    onClick = { onDialPhone(lead.contactPhone) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Call")
                 }
             }
             if (lead.contactEmail.isNotBlank()) {
@@ -803,7 +1333,7 @@ fun EmptyStateCard(
 ) {
     Box(
         modifier = Modifier
-            .fillMaxSize()
+            .fillMaxWidth()
             .padding(28.dp),
         contentAlignment = Alignment.Center,
     ) {

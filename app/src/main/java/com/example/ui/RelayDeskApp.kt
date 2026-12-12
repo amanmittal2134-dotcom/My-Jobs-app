@@ -227,6 +227,7 @@ private fun AuthenticatedWorkspace(
     val playgroundProviderUsed by viewModel.playgroundProviderUsed.collectAsStateWithLifecycle()
     val aiTrainingProfile by viewModel.aiTrainingProfile.collectAsStateWithLifecycle()
     val trainerMessages by viewModel.trainerMessages.collectAsStateWithLifecycle()
+    val pendingTrainerAttachments by viewModel.pendingTrainerAttachments.collectAsStateWithLifecycle()
 
     LaunchedEffect(pendingZohoAuthCode) {
         if (!pendingZohoAuthCode.isNullOrBlank()) {
@@ -464,8 +465,13 @@ private fun AuthenticatedWorkspace(
                             1 -> LeadsScreen(
                                 leads = leads,
                                 defaultResume = defaultResume,
+                                queueState = queueState,
+                                cooldownMinutes = preferences.cooldownMinutes,
+                                campaignForm = campaignForm,
                                 isBusy = isCampaignRunning,
                                 isAiBusy = isAiBusy,
+                                onToggleQueuePause = viewModel::toggleQueuePauseResume,
+                                onLaunchBoardScrape = viewModel::launchQuickBoardScrape,
                                 onDirectCompanyLookup = viewModel::runDirectCompanyLookup,
                                 onFindMissingEmails = viewModel::findMissingEmailsForExistingLeads,
                                 onLoadLatestRun = { viewModel.loadLatestApifyRun() },
@@ -506,11 +512,15 @@ private fun AuthenticatedWorkspace(
                             3 -> AiTrainerScreen(
                                 trainingProfile = aiTrainingProfile,
                                 trainerMessages = trainerMessages,
+                                pendingAttachments = pendingTrainerAttachments,
                                 preferences = preferences,
                                 resumes = resumes,
                                 aiProviders = secretBundle.aiProviders,
                                 isAiBusy = isAiBusy,
                                 onSendChatMessage = viewModel::sendTrainerChatMessage,
+                                onAttachImage = { uri -> viewModel.attachTrainerMedia(uri, isImage = true) },
+                                onAttachFile = { uri -> viewModel.attachTrainerMedia(uri, isImage = false) },
+                                onRemoveAttachment = viewModel::removePendingTrainerAttachment,
                                 onClearChat = viewModel::clearTrainerChat,
                                 onUpdateTrainingProfile = { transform ->
                                     viewModel.updateAiTrainingProfile(showSuccessToast = true, transform = transform)

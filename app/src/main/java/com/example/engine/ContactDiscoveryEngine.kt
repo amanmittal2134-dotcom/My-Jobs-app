@@ -8,6 +8,7 @@ import com.example.data.ExtraApiKeys
 import com.example.data.JobLead
 import com.example.data.JobSourcePlatform
 import com.example.data.LeadStatus
+import com.example.security.NetworkSecurityValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -95,14 +96,29 @@ class ContactDiscoveryEngine(
             item.optString("posterName"),
         )
 
-        val combinedText = "$rawTitle\n$rawCompany\n$description\n${item.optString("applyUrl")}\n$jobUrl"
+        val combinedText = "$rawTitle\n$rawCompany\n$description\n${item.optString("applyUrl")}\n${item.optString("externalApplyLink")}\n$jobUrl"
         val directEmail = firstNonBlank(
             item.optString("contactEmail"),
             item.optString("email"),
             ApifyNormalizer.extractBestEmail(combinedText)
         ).lowercase()
 
-        val careerUrl = ApifyNormalizer.extractCareerUrl(combinedText, item.optString("applyUrl").ifBlank { jobUrl })
+        val directPhone = firstNonBlank(
+            item.optString("contactPhone"),
+            item.optString("phone"),
+            item.optString("phoneNumber"),
+            item.optString("mobile"),
+            item.optString("whatsapp"),
+            ApifyNormalizer.extractBestPhoneNumber(combinedText),
+        )
+
+        val applyFallback = firstNonBlank(
+            item.optString("externalApplyLink"),
+            item.optString("applyUrl"),
+            jobUrl,
+        )
+        val careerUrl = ApifyNormalizer.extractCareerUrl(combinedText, applyFallback)
+        val applicationLink = ApifyNormalizer.extractApplicationOrForumUrl(combinedText, applyFallback)
         val skills = ApifyNormalizer.extractSkills("$rawTitle $description")
         val normalizedComp = ApifyNormalizer.normalizeCompanyName(rawCompany)
 
@@ -115,14 +131,16 @@ class ContactDiscoveryEngine(
             jobUrl = jobUrl.take(950),
             contactName = contactName.take(140),
             contactEmail = directEmail.take(240),
+            contactPhone = directPhone.take(40),
             careerUrl = careerUrl.take(950),
+            applicationLink = applicationLink.take(950),
             detectedSkills = skills,
             jobDescription = description.take(14_000),
             sourcePlatform = source.name,
             emailSource = if (directEmail.isNotBlank()) EmailDiscoverySource.TEXT.name else EmailDiscoverySource.NONE.name,
             status = when {
                 directEmail.isNotBlank() -> LeadStatus.READY.name
-                careerUrl.isNotBlank() -> LeadStatus.CAREER_PAGE.name
+                careerUrl.isNotBlank() || applicationLink.isNotBlank() -> LeadStatus.CAREER_PAGE.name
                 else -> LeadStatus.NO_EMAIL.name
             },
             apifyRunId = apifyRunId,
@@ -368,17 +386,19 @@ class ContactDiscoveryEngine(
     suspend fun testWebhook(webhookUrl: String, webhookSecret: String, eventName: String = "relaydesk.test"): Result<String> =
         withContext(Dispatchers.IO) {
             val cleanUrl = webhookUrl.trim()
-            if (!cleanUrl.startsWith("https://")) {
-                return@withContext Result.failure(IllegalArgumentException("Webhook URL must start with https:// for security."))
+            val validUri = NetworkSecurityValidator.validatePublicHttpsUrl(cleanUrl).getOrElse { err ->
+                return@withContext Result.failure(err)
             }
-            val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+            val conn = (validUri.toURL().openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10_000
                 readTimeout = 10_000
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
-                if (webhookSecret.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer ${webhookSecret.trim()}")
+                val safeSecret = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(webhookSecret)
+                if (safeSecret.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $safeSecret")
                 }
             }
             try {
@@ -395,7 +415,7 @@ class ContactDiscoveryEngine(
                     Result.failure(Exception("Webhook returned HTTP $code."))
                 }
             } catch (e: Exception) {
-                Result.failure(Exception(e.localizedMessage ?: "Webhook request failed."))
+                Result.failure(Exception(NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "Webhook request failed.")))
             } finally {
                 conn.disconnect()
             }
@@ -407,8 +427,9 @@ class ContactDiscoveryEngine(
                 requestMethod = "POST"
                 connectTimeout = 12_000
                 readTimeout = 15_000
+                instanceFollowRedirects = false
                 doOutput = true
-                setRequestProperty("X-API-KEY", apiKey)
+                setRequestProperty("X-API-KEY", NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(apiKey))
                 setRequestProperty("Content-Type", "application/json")
             }
             try {
@@ -439,7 +460,7 @@ class ContactDiscoveryEngine(
                 }
                 Result.success(GoogleSnippetResult(textBuilder.toString(), urls))
             } catch (e: Exception) {
-                Result.failure(e)
+                Result.failure(Exception(NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "Serper lookup failed.")))
             } finally {
                 conn.disconnect()
             }
@@ -458,6 +479,7 @@ class ContactDiscoveryEngine(
             requestMethod = "GET"
             connectTimeout = 12_000
             readTimeout = 15_000
+            instanceFollowRedirects = false
         }
         try {
             val code = conn.responseCode
@@ -482,7 +504,7 @@ class ContactDiscoveryEngine(
             }
             Result.success(GoogleSnippetResult(textBuilder.toString(), urls))
         } catch (e: Exception) {
-            Result.failure(e)
+            Result.failure(Exception(NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "Google CSE lookup failed.")))
         } finally {
             conn.disconnect()
         }
@@ -497,6 +519,7 @@ class ContactDiscoveryEngine(
                 requestMethod = "GET"
                 connectTimeout = 10_000
                 readTimeout = 10_000
+                instanceFollowRedirects = false
             }
             try {
                 if (conn.responseCode !in 200..299) return@withContext ""

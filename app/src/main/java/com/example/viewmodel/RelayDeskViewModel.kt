@@ -1,6 +1,8 @@
 package com.example.viewmodel
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
@@ -30,6 +32,7 @@ import com.example.data.OutreachQueueState
 import com.example.data.RelayDeskRepository
 import com.example.data.ResumeRecord
 import com.example.data.SortOption
+import com.example.data.TrainerAttachment
 import com.example.data.WorkspacePreferences
 import com.example.data.ZohoAuthMode
 import com.example.data.ZohoCredentials
@@ -47,6 +50,7 @@ import com.example.security.VaultCrypto
 import com.example.security.VaultEnvelope
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,6 +61,9 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.Calendar
 import java.util.UUID
 
@@ -242,12 +249,15 @@ class RelayDeskViewModel(
             AiTrainerMessage(
                 id = "welcome_trainer",
                 fromUser = false,
-                text = "Welcome to your RelayDesk AI Trainer! Teach me by writing naturally—tell me your preferred tone, target roles, projects, salary/availability, or rules to follow. Anything you teach is saved to your synced AI Brain and used automatically for cover letters, Mail Smart Replies, and job campaigns.",
+                text = "Welcome to your RelayDesk AI & Apify Trainer! Teach me by writing naturally or sharing images/screenshots & files (Apify Actor JSON schemas, CSVs, PDFs, job specs). Anything you teach is saved to your AI Brain and actively rewrites Apify queries, adapts Actor JSON payloads, filters/scores scraped leads, and writes tailored emails.",
                 engineLabel = "RelayDesk AI Brain",
             )
         )
     )
     val trainerMessages: StateFlow<List<AiTrainerMessage>> = _trainerMessages.asStateFlow()
+
+    private val _pendingTrainerAttachments = MutableStateFlow<List<TrainerAttachment>>(emptyList())
+    val pendingTrainerAttachments: StateFlow<List<TrainerAttachment>> = _pendingTrainerAttachments.asStateFlow()
 
     private var queueJob: Job? = null
 
@@ -326,21 +336,24 @@ class RelayDeskViewModel(
         linkedinPosts: String,
         linkedinJobs: String,
         naukriJobs: String,
+        indeedJobs: String,
         googleSearch: String,
     ) {
         val normPosts = ApifyNormalizer.normalizeActorId(linkedinPosts)
         val normJobs = ApifyNormalizer.normalizeActorId(linkedinJobs)
         val normNaukri = ApifyNormalizer.normalizeActorId(naukriJobs)
+        val normIndeed = ApifyNormalizer.normalizeActorId(indeedJobs)
         val normGoogle = ApifyNormalizer.normalizeActorId(googleSearch)
         viewModelScope.launch {
             val updated = preferences.value.copy(
                 linkedinPostsActorId = normPosts,
                 linkedinJobsActorId = normJobs,
                 naukriJobsActorId = normNaukri,
+                indeedJobsActorId = normIndeed,
                 googleSearchActorId = normGoogle,
             )
             repository.savePreferences(updated).onSuccess {
-                postSuccess("Saved & normalized Apify Actor IDs.")
+                postSuccess("Saved & normalized Apify Actor IDs (LinkedIn, Naukri, Indeed & Google).")
             }.onFailure { err ->
                 postError(err.toFriendlyMessage("Failed to save Actor IDs."))
             }
@@ -353,10 +366,20 @@ class RelayDeskViewModel(
         _campaignForm.update(transform)
     }
 
+    fun launchQuickBoardScrape(source: JobSourcePlatform) {
+        _campaignForm.update { form ->
+            form.copy(
+                source = source,
+                jobTitles = form.jobTitles.ifBlank { "UI/UX Designer" },
+            )
+        }
+        launchCampaign()
+    }
+
     fun autoFillCampaignFromPrompt() {
         val prompt = _campaignForm.value.quickPrompt.trim()
         if (prompt.isBlank()) {
-            postError("Type a quick prompt first, e.g. \"Find 20 UI/UX Designer jobs in India for 1-2 years experience\".")
+            postError("Type a quick prompt first, e.g. \"Find 20 UI/UX Designer jobs on Indeed or Naukri in India for 1-2 years experience\".")
             return
         }
         viewModelScope.launch {
@@ -386,7 +409,7 @@ class RelayDeskViewModel(
     fun launchCampaign() {
         val form = _campaignForm.value
         if (form.jobTitles.isBlank()) {
-            postError("Enter at least one Job Title before launching.")
+            postError("Enter at least one Job Profile / Title before launching.")
             return
         }
         val accounts = secretBundle.value.apifyAccounts
@@ -399,17 +422,52 @@ class RelayDeskViewModel(
             JobSourcePlatform.LINKEDIN_POSTS -> prefs.linkedinPostsActorId
             JobSourcePlatform.LINKEDIN_JOBS -> prefs.linkedinJobsActorId
             JobSourcePlatform.NAUKRI_JOBS -> prefs.naukriJobsActorId
+            JobSourcePlatform.INDEED_JOBS -> prefs.indeedJobsActorId
             JobSourcePlatform.DIRECT_LOOKUP -> prefs.googleSearchActorId
         }
 
         viewModelScope.launch {
             _isCampaignRunning.value = true
-            _campaignProgressLabel.value = "Running ${form.source.label} scraper via Apify..."
             try {
+                val training = aiTrainingProfile.value
+                val defaultResume = getDefaultResume()
+                val hasTrainingGuidance = training.masterInstructions.isNotBlank() ||
+                    training.jobFilterPrompt.isNotBlank() ||
+                    training.trainedRules.isNotEmpty() ||
+                    training.knowledgeBaseText.isNotBlank() ||
+                    defaultResume != null
+
+                // 1. LIVE AI QUERY REWRITING & CUSTOM ACTOR JSON PAYLOAD ADAPTATION
+                var aiRewrittenQuery: String? = null
+                var aiCustomPayload: JSONObject? = null
+                var aiPlanNote = ""
+                if (hasTrainingGuidance) {
+                    _campaignProgressLabel.value = "Applying trained AI Brain to ${form.source.label} query & Actor JSON..."
+                    val plannerProvider = resolveProviderForTask(AiTaskType.PROMPT_PARSER)
+                    aiService.buildAiApifyRunPlan(
+                        actorId = actorId,
+                        form = form,
+                        training = training,
+                        resume = defaultResume,
+                        selectedProvider = plannerProvider,
+                    ).onSuccess { plan ->
+                        if (plan.rewrittenQuery.isNotBlank()) aiRewrittenQuery = plan.rewrittenQuery
+                        val trimmedPayload = plan.customPayloadJson.trim()
+                        if (trimmedPayload.startsWith("{") && trimmedPayload.length > 2) {
+                            aiCustomPayload = runCatching { JSONObject(trimmedPayload) }.getOrNull()
+                        }
+                        if (plan.rationale.isNotBlank()) aiPlanNote = "AI adapted: ${plan.rationale}"
+                    }
+                }
+
+                // 2. RUN APIFY ACTOR WITH AUTOMATIC CREDIT FAILOVER
+                _campaignProgressLabel.value = "Scraping ${form.scrapeLimit} ${form.source.label} via Apify..."
                 val runResult = apifyService.runCampaignActorWithFailover(
                     accounts = accounts,
                     rawActorId = actorId,
                     form = form,
+                    aiRewrittenQuery = aiRewrittenQuery,
+                    customPayloadOverride = aiCustomPayload,
                     onAccountOutOfCredits = { accId -> markApifyAccountOutOfCredits(accId) },
                     onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
                 ).getOrElse { err ->
@@ -417,14 +475,52 @@ class RelayDeskViewModel(
                     return@launch
                 }
 
-                _campaignProgressLabel.value = "Scanning ${runResult.items.size} items (regex, cache & capped Google lookups)..."
-                val rawLeads = runResult.items.take(form.scrapeLimit).map { item ->
+                val parsedLeads = runResult.items.take(form.scrapeLimit).map { item ->
                     contactDiscovery.parseRawApifyItem(item, form.source, runResult.runId)
                 }
 
+                // 3. AI POST-SCRAPE LEAD FILTERING & MATCH SCORING (BEFORE GOOGLE CREDITS)
+                var aiFilteredCount = 0
+                val scoredLeads = if (parsedLeads.isNotEmpty() && hasTrainingGuidance) {
+                    _campaignProgressLabel.value = "AI scoring & filtering ${parsedLeads.size} scraped leads against your trained rules..."
+                    val filterProvider = resolveProviderForTask(AiTaskType.PROMPT_PARSER)
+                    val evals = aiService.filterAndScoreScrapedLeads(
+                        leads = parsedLeads,
+                        form = form,
+                        training = training,
+                        resume = defaultResume,
+                        selectedProvider = filterProvider,
+                    ).getOrDefault(emptyMap())
+
+                    val mapped = parsedLeads.mapIndexed { idx, lead ->
+                        val ev = evals[idx]
+                        if (ev != null) {
+                            val rejected = !ev.keep || (prefs.strictRelevanceFilter && ev.score < 35)
+                            if (rejected) aiFilteredCount++
+                            lead.copy(
+                                aiMatchScore = ev.score,
+                                status = if (rejected) LeadStatus.FILTERED.name else lead.status,
+                            )
+                        } else {
+                            lead
+                        }
+                    }
+                    if (form.sortBy == SortOption.TOP_MATCH) {
+                        mapped.sortedByDescending { it.aiMatchScore }
+                    } else {
+                        mapped
+                    }
+                } else {
+                    parsedLeads
+                }
+
+                val leadsToEnrich = scoredLeads.filter { it.statusEnum != LeadStatus.FILTERED }
+                val aiRejectedLeads = scoredLeads.filter { it.statusEnum == LeadStatus.FILTERED }
+
+                _campaignProgressLabel.value = "Extracting emails, phones, forms & links (${leadsToEnrich.size} kept, $aiFilteredCount AI-filtered)..."
                 val latestBundle = secretStore.getBundle()
                 val enriched = contactDiscovery.enrichLeadsCreditEfficiently(
-                    rawLeads = rawLeads,
+                    rawLeads = leadsToEnrich,
                     existingLeads = leads.value,
                     existingCache = companyCache.value,
                     targetTitles = form.jobTitles,
@@ -440,8 +536,9 @@ class RelayDeskViewModel(
                     onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
                 )
 
-                _campaignProgressLabel.value = "Saving ${enriched.leads.size} enriched leads..."
-                enriched.leads.forEach { lead -> repository.addLead(lead) }
+                val allFinalLeads = enriched.leads + aiRejectedLeads
+                _campaignProgressLabel.value = "Saving ${allFinalLeads.size} leads (emails, phones & links)..."
+                allFinalLeads.forEach { lead -> repository.addLead(lead) }
                 enriched.updatedCaches.forEach { c ->
                     repository.upsertCompanyCache(
                         companyName = c.companyName,
@@ -452,9 +549,18 @@ class RelayDeskViewModel(
                     )
                 }
 
-                val summary = enriched.creditSummary
+                val combinedNote = listOfNotNull(
+                    runResult.failoverNotes.joinToString(" · ").takeIf { it.isNotBlank() },
+                    aiPlanNote.takeIf { it.isNotBlank() },
+                    if (aiFilteredCount > 0) "$aiFilteredCount filtered by trained AI" else null,
+                    enriched.creditSummary.note.takeIf { it.isNotBlank() },
+                ).joinToString(" · ")
+
+                val summary = enriched.creditSummary.copy(
+                    jobsScraped = parsedLeads.size,
+                    note = combinedNote,
+                )
                 _lastCreditSummary.value = summary
-                val failoverNote = runResult.failoverNotes.joinToString(" · ")
                 repository.saveCampaignRun(
                     CampaignRun(
                         userId = currentUserId,
@@ -472,13 +578,15 @@ class RelayDeskViewModel(
                         googleLookupsUsed = summary.googleLookupsUsed,
                         careerPagesFound = summary.careerPagesFound,
                         status = "COMPLETED",
-                        summaryNote = failoverNote.ifBlank { summary.note },
+                        summaryNote = combinedNote,
                     )
                 )
 
-                val readyCount = enriched.leads.count { it.statusEnum == LeadStatus.READY }
+                val readyCount = allFinalLeads.count { it.statusEnum == LeadStatus.READY }
+                val phoneCount = allFinalLeads.count { it.contactPhone.isNotBlank() }
+                val linkCount = allFinalLeads.count { it.bestExternalLink.isNotBlank() }
                 postSuccess(
-                    "Scraped ${summary.jobsScraped} jobs · $readyCount ready to email · ${summary.googleLookupsUsed}/${summary.googleLookupCap} Google lookups used."
+                    "Scraped ${summary.jobsScraped} ${form.source.badgeLabel} · $readyCount ready emails · $phoneCount phones · $linkCount links"
                 )
 
                 if (form.autoSendEnabled && readyCount > 0) {
@@ -498,6 +606,7 @@ class RelayDeskViewModel(
             JobSourcePlatform.LINKEDIN_POSTS -> prefs.linkedinPostsActorId
             JobSourcePlatform.LINKEDIN_JOBS -> prefs.linkedinJobsActorId
             JobSourcePlatform.NAUKRI_JOBS -> prefs.naukriJobsActorId
+            JobSourcePlatform.INDEED_JOBS -> prefs.indeedJobsActorId
             JobSourcePlatform.DIRECT_LOOKUP -> prefs.googleSearchActorId
         }
         viewModelScope.launch {
@@ -1200,18 +1309,22 @@ class RelayDeskViewModel(
             return
         }
         viewModelScope.launch {
-            val bundle = secretStore.getBundle()
             val newId = "apify_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-            val isFirst = bundle.apifyAccounts.isEmpty()
-            val account = ApifyAccount(
-                id = newId,
-                label = label.trim().ifBlank { "Apify Account ${bundle.apifyAccounts.size + 1}" },
-                token = cleaned,
-                active = isFirst,
-                outOfCredits = false,
-            )
-            secretStore.saveBundle(bundle.copy(apifyAccounts = bundle.apifyAccounts + account))
-            postSuccess("Saved ${account.label} (encrypted locally). Verifying credits...")
+            var createdLabel = label.trim()
+            secretStore.updateBundle { bundle ->
+                val isFirst = bundle.apifyAccounts.isEmpty()
+                val finalLabel = createdLabel.ifBlank { "Apify Account ${bundle.apifyAccounts.size + 1}" }
+                createdLabel = finalLabel
+                val account = ApifyAccount(
+                    id = newId,
+                    label = finalLabel,
+                    token = cleaned,
+                    active = isFirst,
+                    outOfCredits = false,
+                )
+                bundle.copy(apifyAccounts = bundle.apifyAccounts + account)
+            }
+            postSuccess("Saved $createdLabel (encrypted permanently on device). Verifying credits...")
             testApifyAccount(newId)
         }
     }
@@ -1219,23 +1332,24 @@ class RelayDeskViewModel(
     fun testApifyAccount(accountId: String) {
         viewModelScope.launch {
             _testingApifyId.value = accountId
-            val bundle = secretStore.getBundle()
-            val target = bundle.apifyAccounts.firstOrNull { it.id == accountId } ?: run {
+            val target = secretStore.getBundle().apifyAccounts.firstOrNull { it.id == accountId } ?: run {
                 _testingApifyId.value = null
                 return@launch
             }
             val result = apifyService.testAccount(target.token)
-            val updatedList = secretStore.getBundle().apifyAccounts.map { acc ->
-                if (acc.id == accountId) {
-                    acc.copy(
-                        outOfCredits = result.outOfCredits,
-                        verifiedUsername = result.username.ifBlank { acc.verifiedUsername },
-                        planName = result.planName.ifBlank { acc.planName },
-                        remainingCreditsText = result.remainingCreditsText.ifBlank { result.message },
-                    )
-                } else acc
+            secretStore.updateBundle { current ->
+                val updatedList = current.apifyAccounts.map { acc ->
+                    if (acc.id == accountId) {
+                        acc.copy(
+                            outOfCredits = result.outOfCredits,
+                            verifiedUsername = result.username.ifBlank { acc.verifiedUsername },
+                            planName = result.planName.ifBlank { acc.planName },
+                            remainingCreditsText = result.remainingCreditsText.ifBlank { result.message },
+                        )
+                    } else acc
+                }
+                current.copy(apifyAccounts = updatedList)
             }
-            secretStore.saveBundle(secretStore.getBundle().copy(apifyAccounts = updatedList))
             if (result.success) postSuccess(result.message) else postError(result.message)
             _testingApifyId.value = null
         }
@@ -1243,33 +1357,36 @@ class RelayDeskViewModel(
 
     fun setActiveApifyAccount(accountId: String) {
         viewModelScope.launch {
-            val bundle = secretStore.getBundle()
-            val updated = bundle.apifyAccounts.map {
-                it.copy(
-                    active = it.id == accountId,
-                    outOfCredits = if (it.id == accountId) false else it.outOfCredits,
-                )
+            secretStore.updateBundle { bundle ->
+                val updated = bundle.apifyAccounts.map {
+                    it.copy(
+                        active = it.id == accountId,
+                        outOfCredits = if (it.id == accountId) false else it.outOfCredits,
+                    )
+                }
+                bundle.copy(apifyAccounts = updated)
             }
-            secretStore.saveBundle(bundle.copy(apifyAccounts = updated))
         }
     }
 
     private suspend fun markApifyAccountOutOfCredits(accountId: String) {
-        val bundle = secretStore.getBundle()
-        val updated = bundle.apifyAccounts.map {
-            if (it.id == accountId) it.copy(outOfCredits = true, active = false) else it
+        secretStore.updateBundle { bundle ->
+            val updated = bundle.apifyAccounts.map {
+                if (it.id == accountId) it.copy(outOfCredits = true, active = false) else it
+            }
+            bundle.copy(apifyAccounts = updated)
         }
-        secretStore.saveBundle(bundle.copy(apifyAccounts = updated))
     }
 
     fun removeApifyAccount(accountId: String) {
         viewModelScope.launch {
-            val bundle = secretStore.getBundle()
-            val remaining = bundle.apifyAccounts.filterNot { it.id == accountId }
-            val fixed = if (remaining.isNotEmpty() && remaining.none { it.active }) {
-                remaining.mapIndexed { idx, acc -> acc.copy(active = idx == 0) }
-            } else remaining
-            secretStore.saveBundle(bundle.copy(apifyAccounts = fixed))
+            secretStore.updateBundle { bundle ->
+                val remaining = bundle.apifyAccounts.filterNot { it.id == accountId }
+                val fixed = if (remaining.isNotEmpty() && remaining.none { it.active }) {
+                    remaining.mapIndexed { idx, acc -> acc.copy(active = idx == 0) }
+                } else remaining
+                bundle.copy(apifyAccounts = fixed)
+            }
             postInfo("Removed Apify account.")
         }
     }
@@ -1460,15 +1577,15 @@ class RelayDeskViewModel(
     }
 
     private suspend fun saveZohoCredentials(updated: ZohoCredentials) {
-        val current = secretStore.getBundle()
-        secretStore.saveBundle(current.copy(zohoCredentials = updated))
+        secretStore.updateBundle { current ->
+            current.copy(zohoCredentials = updated)
+        }
     }
 
     // --- EXTRA API KEYS HUB (ENCRYPTED IN ANDROID KEYSTORE + CLOUD VAULT) ---
 
     fun saveExtraApiKeys(updated: ExtraApiKeys) {
         viewModelScope.launch {
-            val current = secretStore.getBundle()
             val cleaned = ExtraApiKeys(
                 serperApiKey = ApifyNormalizer.cleanToken(updated.serperApiKey),
                 googleCseApiKey = ApifyNormalizer.cleanToken(updated.googleCseApiKey),
@@ -1477,15 +1594,18 @@ class RelayDeskViewModel(
                 webhookUrl = updated.webhookUrl.trim(),
                 webhookSecret = ApifyNormalizer.cleanToken(updated.webhookSecret),
             )
-            secretStore.saveBundle(current.copy(extraApiKeys = cleaned))
+            secretStore.updateBundle { current ->
+                current.copy(extraApiKeys = cleaned)
+            }
             postSuccess("Encrypted & saved ${cleaned.configuredCount} integration keys locally.")
         }
     }
 
     fun clearExtraApiKeys() {
         viewModelScope.launch {
-            val current = secretStore.getBundle()
-            secretStore.saveBundle(current.copy(extraApiKeys = ExtraApiKeys()))
+            secretStore.updateBundle { current ->
+                current.copy(extraApiKeys = ExtraApiKeys())
+            }
             postInfo("Cleared optional search, enrichment, and webhook API keys.")
         }
     }
@@ -1673,63 +1793,69 @@ class RelayDeskViewModel(
             return
         }
         viewModelScope.launch {
-            val bundle = secretStore.getBundle()
             val newId = "ai_${UUID.randomUUID().toString().replace("-", "").take(10)}"
-            val profile = AiProviderProfile(
-                id = newId,
-                label = label.trim().ifBlank { "${providerType.label} #${bundle.aiProviders.size + 1}" },
-                providerType = providerType.name,
-                apiKey = cleanedKey,
-                modelName = modelName.trim().ifBlank { providerType.defaultModel },
-                baseUrl = baseUrl.trim().ifBlank { providerType.defaultBaseUrl },
-                systemPersona = systemPersona.trim(),
-                enabled = true,
-            )
-            secretStore.saveBundle(bundle.copy(aiProviders = bundle.aiProviders + profile))
-            postSuccess("Encrypted & saved ${profile.label}. Testing live connection...")
+            var createdLabel = label.trim()
+            secretStore.updateBundle { bundle ->
+                val finalLabel = createdLabel.ifBlank { "${providerType.label} #${bundle.aiProviders.size + 1}" }
+                createdLabel = finalLabel
+                val profile = AiProviderProfile(
+                    id = newId,
+                    label = finalLabel,
+                    providerType = providerType.name,
+                    apiKey = cleanedKey,
+                    modelName = modelName.trim().ifBlank { providerType.defaultModel },
+                    baseUrl = baseUrl.trim().ifBlank { providerType.defaultBaseUrl },
+                    systemPersona = systemPersona.trim(),
+                    enabled = true,
+                )
+                bundle.copy(aiProviders = bundle.aiProviders + profile)
+            }
+            postSuccess("Encrypted & saved $createdLabel. Testing live connection...")
             testAiProvider(newId)
         }
     }
 
     fun toggleAiProviderEnabled(providerId: String, enabled: Boolean) {
         viewModelScope.launch {
-            val bundle = secretStore.getBundle()
-            val updated = bundle.aiProviders.map {
-                if (it.id == providerId) it.copy(enabled = enabled) else it
+            secretStore.updateBundle { bundle ->
+                val updated = bundle.aiProviders.map {
+                    if (it.id == providerId) it.copy(enabled = enabled) else it
+                }
+                bundle.copy(aiProviders = updated)
             }
-            secretStore.saveBundle(bundle.copy(aiProviders = updated))
         }
     }
 
     fun testAiProvider(providerId: String) {
         viewModelScope.launch {
             _testingAiProviderId.value = providerId
-            val bundle = secretStore.getBundle()
-            val target = bundle.aiProviders.firstOrNull { it.id == providerId } ?: run {
+            val target = secretStore.getBundle().aiProviders.firstOrNull { it.id == providerId } ?: run {
                 _testingAiProviderId.value = null
                 return@launch
             }
             aiService.testExternalProvider(target)
                 .onSuccess { (reply, latencyMs) ->
-                    val latest = secretStore.getBundle()
-                    val updated = latest.aiProviders.map { p ->
-                        if (p.id == providerId) {
-                            p.copy(
-                                lastVerifiedText = "Verified (${latencyMs}ms): $reply",
-                                lastLatencyMs = latencyMs,
-                            )
-                        } else p
+                    secretStore.updateBundle { latest ->
+                        val updated = latest.aiProviders.map { p ->
+                            if (p.id == providerId) {
+                                p.copy(
+                                    lastVerifiedText = "Verified (${latencyMs}ms): $reply",
+                                    lastLatencyMs = latencyMs,
+                                )
+                            } else p
+                        }
+                        latest.copy(aiProviders = updated)
                     }
-                    secretStore.saveBundle(latest.copy(aiProviders = updated))
                     postSuccess("${target.label} verified in ${latencyMs}ms!")
                 }
                 .onFailure { err ->
                     val msg = err.toFriendlyMessage("Verification failed.")
-                    val latest = secretStore.getBundle()
-                    val updated = latest.aiProviders.map { p ->
-                        if (p.id == providerId) p.copy(lastVerifiedText = "Error: $msg") else p
+                    secretStore.updateBundle { latest ->
+                        val updated = latest.aiProviders.map { p ->
+                            if (p.id == providerId) p.copy(lastVerifiedText = "Error: $msg") else p
+                        }
+                        latest.copy(aiProviders = updated)
                     }
-                    secretStore.saveBundle(latest.copy(aiProviders = updated))
                     postError("${target.label}: $msg")
                 }
             _testingAiProviderId.value = null
@@ -1738,27 +1864,28 @@ class RelayDeskViewModel(
 
     fun removeAiProvider(providerId: String) {
         viewModelScope.launch {
-            val bundle = secretStore.getBundle()
-            val remaining = bundle.aiProviders.filterNot { it.id == providerId }
-            val cleanedRouting = bundle.aiTaskRouting.filterValues { it != providerId }
-            secretStore.saveBundle(bundle.copy(aiProviders = remaining, aiTaskRouting = cleanedRouting))
+            secretStore.updateBundle { bundle ->
+                val remaining = bundle.aiProviders.filterNot { it.id == providerId }
+                val cleanedRouting = bundle.aiTaskRouting.filterValues { it != providerId }
+                bundle.copy(aiProviders = remaining, aiTaskRouting = cleanedRouting)
+            }
             postInfo("Removed AI provider and reset any routes using it to Built-in Firebase AI.")
         }
     }
 
     fun assignAiTaskRoute(task: AiTaskType, providerId: String) {
         viewModelScope.launch {
-            val bundle = secretStore.getBundle()
-            val updatedRouting = bundle.aiTaskRouting.toMutableMap().apply {
-                this[task.name] = providerId
+            var resolvedEngineName = "Built-in Firebase AI Logic"
+            secretStore.updateBundle { bundle ->
+                val updatedRouting = bundle.aiTaskRouting.toMutableMap().apply {
+                    this[task.name] = providerId
+                }
+                if (providerId != BUILT_IN_FIREBASE_AI_ID) {
+                    resolvedEngineName = bundle.aiProviders.firstOrNull { it.id == providerId }?.label ?: "Selected AI"
+                }
+                bundle.copy(aiTaskRouting = updatedRouting)
             }
-            secretStore.saveBundle(bundle.copy(aiTaskRouting = updatedRouting))
-            val engineName = if (providerId == BUILT_IN_FIREBASE_AI_ID) {
-                "Built-in Firebase AI Logic"
-            } else {
-                bundle.aiProviders.firstOrNull { it.id == providerId }?.label ?: "Selected AI"
-            }
-            postSuccess("${task.label} -> $engineName")
+            postSuccess("${task.label} -> $resolvedEngineName")
         }
     }
 
@@ -1838,19 +1965,134 @@ class RelayDeskViewModel(
         )
     }
 
+    fun attachTrainerMedia(uri: Uri, isImage: Boolean) {
+        if (_pendingTrainerAttachments.value.size >= 4) {
+            postInfo("Attach up to 4 images or files per training message.")
+            return
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val mime = appContext.contentResolver.getType(uri).orEmpty().ifBlank {
+                        if (isImage) "image/jpeg" else "application/octet-stream"
+                    }
+                    val displayName = PdfResumeExtractor.resolveDisplayName(appContext, uri)
+                        .orEmpty()
+                        .ifBlank { if (isImage) "screenshot.jpg" else "apify_data.txt" }
+                    val rawBytes = readUriBoundedBytes(uri, MAX_TRAINER_ATTACHMENT_BYTES)
+                        ?: throw IllegalArgumentException("Could not open selected file.")
+
+                    val treatAsImage = isImage || mime.startsWith("image/", ignoreCase = true)
+                    if (treatAsImage) {
+                        val bmp = decodeScaledBitmap(rawBytes, maxDim = 1280)
+                            ?: throw IllegalArgumentException("Unsupported image format.")
+                        TrainerAttachment(
+                            id = "att_${UUID.randomUUID().toString().replace("-", "").take(8)}",
+                            displayName = displayName,
+                            mimeType = mime,
+                            isImage = true,
+                            bitmap = bmp,
+                            sizeBytes = rawBytes.size.toLong(),
+                        )
+                    } else {
+                        val isPdf = mime.contains("pdf", ignoreCase = true) ||
+                            displayName.endsWith(".pdf", ignoreCase = true) ||
+                            (rawBytes.size >= 5 && String(rawBytes, 0, 5, Charsets.US_ASCII) == "%PDF-")
+                        val extracted = if (isPdf) {
+                            PdfResumeExtractor.extractReadableTextFromPdf(rawBytes)
+                        } else {
+                            String(rawBytes, Charsets.UTF_8)
+                                .replace('\u0000', ' ')
+                                .trim()
+                                .take(18_000)
+                        }
+                        if (extracted.isBlank()) {
+                            throw IllegalArgumentException("No readable text or JSON found inside $displayName.")
+                        }
+                        TrainerAttachment(
+                            id = "att_${UUID.randomUUID().toString().replace("-", "").take(8)}",
+                            displayName = displayName,
+                            mimeType = mime,
+                            isImage = false,
+                            extractedText = extracted,
+                            sizeBytes = rawBytes.size.toLong(),
+                        )
+                    }
+                }
+            }
+            result.onSuccess { attachment ->
+                _pendingTrainerAttachments.update { it + attachment }
+                postInfo("Attached ${attachment.displayName} for AI training.")
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Could not attach file."))
+            }
+        }
+    }
+
+    fun removePendingTrainerAttachment(attachmentId: String) {
+        _pendingTrainerAttachments.update { list -> list.filterNot { it.id == attachmentId } }
+    }
+
+    private fun readUriBoundedBytes(uri: Uri, maxBytes: Int): ByteArray? {
+        appContext.contentResolver.openInputStream(uri)?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IllegalArgumentException("File exceeds ${maxBytes / (1024 * 1024)} MB safety limit.")
+                }
+                out.write(buf, 0, read)
+            }
+            return out.toByteArray()
+        }
+        return null
+    }
+
+    private fun decodeScaledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val largest = maxOf(decoded.width, decoded.height)
+        if (largest <= maxDim) return decoded
+        val scale = maxDim.toFloat() / largest.toFloat()
+        val scaled = Bitmap.createScaledBitmap(
+            decoded,
+            (decoded.width * scale).toInt().coerceAtLeast(1),
+            (decoded.height * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+        if (scaled != decoded) decoded.recycle()
+        return scaled
+    }
+
     fun sendTrainerChatMessage(
         messageText: String,
         providerIdOverride: String? = null,
     ) {
         val clean = messageText.trim()
-        if (clean.isBlank()) return
+        val attachments = _pendingTrainerAttachments.value
+        if (clean.isBlank() && attachments.isEmpty()) return
+
+        val attachmentNames = attachments.map { it.displayName }
         val userMsg = AiTrainerMessage(
             id = "usr_${UUID.randomUUID().toString().replace("-", "").take(10)}",
             fromUser = true,
-            text = clean,
+            text = clean.ifBlank { "Shared ${attachments.size} attachment(s) for AI & Apify training." },
+            attachmentNames = attachmentNames,
         )
         val historyBefore = _trainerMessages.value
         _trainerMessages.value = historyBefore + userMsg
+        _pendingTrainerAttachments.value = emptyList()
 
         viewModelScope.launch {
             _isAiBusy.value = true
@@ -1869,6 +2111,7 @@ class RelayDeskViewModel(
                 resume = getDefaultResume(),
                 prefs = preferences.value,
                 selectedProvider = effectiveProvider,
+                attachments = attachments,
             ).onSuccess { result ->
                 val aiMsg = AiTrainerMessage(
                     id = "ai_${UUID.randomUUID().toString().replace("-", "").take(10)}",
@@ -1879,10 +2122,37 @@ class RelayDeskViewModel(
                 )
                 _trainerMessages.update { it + aiMsg }
 
-                if (result.learnedRules.isNotEmpty()) {
+                val hasUpdates = result.learnedRules.isNotEmpty() ||
+                    result.apifyInstructionsUpdate.isNotBlank() ||
+                    result.knowledgeUpdate.isNotBlank()
+                if (hasUpdates) {
                     val current = aiTrainingProfile.value
                     val mergedRules = (result.learnedRules + current.trainedRules).distinct().take(60)
-                    repository.saveAiTrainingProfile(current.copy(trainedRules = mergedRules))
+                    val mergedApifyPrompt = if (result.apifyInstructionsUpdate.isNotBlank()) {
+                        listOf(current.jobFilterPrompt.trim(), result.apifyInstructionsUpdate.trim())
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                            .joinToString("\n\n")
+                            .take(4000)
+                    } else current.jobFilterPrompt
+                    val mergedKnowledge = if (result.knowledgeUpdate.isNotBlank()) {
+                        listOf(current.knowledgeBaseText.trim(), result.knowledgeUpdate.trim())
+                            .filter { it.isNotBlank() }
+                            .distinct()
+                            .joinToString("\n\n")
+                            .take(15_000)
+                    } else current.knowledgeBaseText
+
+                    repository.saveAiTrainingProfile(
+                        current.copy(
+                            trainedRules = mergedRules,
+                            jobFilterPrompt = mergedApifyPrompt,
+                            knowledgeBaseText = mergedKnowledge,
+                        )
+                    )
+                    if (result.apifyInstructionsUpdate.isNotBlank()) {
+                        postSuccess("Updated live Apify AI instructions & synced your AI Brain.")
+                    }
                 }
             }.onFailure { err ->
                 val msg = err.toFriendlyMessage("AI Trainer could not respond.")
@@ -1932,5 +2202,6 @@ class RelayDeskViewModel(
     private companion object {
         const val TAG = "RelayDeskVM"
         const val STOP_TIMEOUT_MS = 5_000L
+        const val MAX_TRAINER_ATTACHMENT_BYTES = 15 * 1024 * 1024
     }
 }

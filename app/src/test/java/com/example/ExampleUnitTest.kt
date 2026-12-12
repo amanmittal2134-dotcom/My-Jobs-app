@@ -98,4 +98,62 @@ class ExampleUnitTest {
     assertNull(ZohoMailService.resolveOfficialZohoRegionFromAccountsServer("https://user@accounts.zoho.in"))
     assertNull(ZohoMailService.resolveOfficialZohoRegionFromAccountsServer("https://accounts.zoho.in:8443"))
   }
+
+  @Test
+  fun securityValidatorBlocksSsrfUnsafeIntentsCrlfAndPathTraversal() {
+    // SSRF & cleartext blocking
+    assertTrue(com.example.security.NetworkSecurityValidator.validatePublicHttpsUrl("http://127.0.0.1/admin").isFailure)
+    assertTrue(com.example.security.NetworkSecurityValidator.validatePublicHttpsUrl("https://169.254.169.254/latest/meta-data").isFailure)
+    assertTrue(com.example.security.NetworkSecurityValidator.validatePublicHttpsUrl("https://10.0.0.1/internal").isFailure)
+    assertTrue(com.example.security.NetworkSecurityValidator.validatePublicHttpsUrl("https://localhost:8080/hook").isFailure)
+    assertTrue(com.example.security.NetworkSecurityValidator.validatePublicHost("192.168.1.1").isFailure)
+    assertTrue(com.example.security.NetworkSecurityValidator.validatePublicHost("127.0.0.1").isFailure)
+
+    // Unsafe Intent URI scheme & local target blocking
+    assertFalse(com.example.security.NetworkSecurityValidator.isSafeBrowserUrl("intent://scan/#Intent;scheme=zxing;end"))
+    assertFalse(com.example.security.NetworkSecurityValidator.isSafeBrowserUrl("javascript:alert(1)"))
+    assertFalse(com.example.security.NetworkSecurityValidator.isSafeBrowserUrl("file:///data/data/com.example/files"))
+    assertFalse(com.example.security.NetworkSecurityValidator.isSafeBrowserUrl("http://127.0.0.1:8080/internal"))
+    assertTrue(com.example.security.NetworkSecurityValidator.isSafeBrowserUrl("https://www.naukri.com/ui-ux-designer-jobs"))
+
+    // SMTP/IMAP CRLF injection sanitization
+    val sanitized = com.example.security.NetworkSecurityValidator.sanitizeHeaderOrProtocolValue("Hello\r\nBcc: attacker@evil.com\nSubject: Pwned")
+    assertFalse(sanitized.contains("\r"))
+    assertFalse(sanitized.contains("\n"))
+
+    // AI model path traversal validation
+    assertTrue(com.example.security.NetworkSecurityValidator.validateModelIdentifier("../../v1/files").isFailure)
+    assertTrue(com.example.security.NetworkSecurityValidator.validateModelIdentifier("gemini-2.5-flash?key=leak").isFailure)
+    assertTrue(com.example.security.NetworkSecurityValidator.validateModelIdentifier("gemini-2.5-flash").isSuccess)
+
+    // Secret redaction
+    val redacted = com.example.security.NetworkSecurityValidator.redactSecrets("Auth failed for Bearer apify_api_1234567890abcdef and key=AIzaSySecretKey12345")
+    assertFalse(redacted.contains("apify_api_1234567890abcdef"))
+    assertFalse(redacted.contains("AIzaSySecretKey12345"))
+  }
+
+  @Test
+  fun apifyNormalizerExtractsPhoneFormsForumsAndBuildsNaukriIndeedLinks() {
+    val postText = "Hiring UI/UX Designer in Bengaluru! WhatsApp HR at +91 98765-43210 or fill https://forms.gle/abc123XYZ today."
+    assertEquals("+919876543210", com.example.engine.ApifyNormalizer.extractBestPhoneNumber(postText))
+    assertEquals("https://forms.gle/abc123XYZ", com.example.engine.ApifyNormalizer.extractApplicationOrForumUrl(postText))
+    assertEquals("Apply Form", com.example.engine.ApifyNormalizer.classifyLinkKind("https://forms.gle/abc123XYZ"))
+    assertEquals("Forum / Group", com.example.engine.ApifyNormalizer.classifyLinkKind("https://www.reddit.com/r/developersIndia/comments/xyz"))
+    assertEquals("Career Website", com.example.engine.ApifyNormalizer.classifyLinkKind("https://boards.greenhouse.io/razorpay/jobs/123"))
+
+    val naukriUrl = com.example.engine.ApifyNormalizer.buildNaukriSearchUrl(
+      jobProfile = "UI/UX Designer",
+      location = "Bengaluru",
+      experience = "1-2 years",
+      sortBy = com.example.data.SortOption.DATE,
+    )
+    assertEquals("https://www.naukri.com/ui-ux-designer-jobs-in-bengaluru?experience=1&sort=date", naukriUrl)
+
+    val indeedUrl = com.example.engine.ApifyNormalizer.buildIndeedSearchUrl(
+      jobProfile = "Product Designer",
+      location = "India",
+      sortBy = com.example.data.SortOption.DATE,
+    )
+    assertTrue(indeedUrl.startsWith("https://in.indeed.com/jobs?q=Product+Designer&l=India&sort=date"))
+  }
 }

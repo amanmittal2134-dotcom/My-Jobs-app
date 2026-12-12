@@ -38,6 +38,17 @@ object ApifyNormalizer {
         "/open-roles", "/openings", "careers."
     )
 
+    private val FORM_OR_FORUM_URL_CUES = listOf(
+        "docs.google.com/forms", "forms.gle", "typeform.com", "tally.so", "airtable.com",
+        "jotform.com", "notion.site", "lu.ma", "reddit.com", "discord.gg", "discord.com",
+        "t.me/", "telegram.me", "chat.whatsapp.com", "wa.me/", "slack.com", "forum",
+        "community.", "naukri.com/job-listings", "indeed.com/viewjob", "in.indeed.com/viewjob"
+    )
+
+    private val PHONE_REGEX = Regex(
+        """(?<!\d)(?:\+?\d{1,3}[\s.\-]?)?(?:\(?\d{2,4}\)?[\s.\-]?)?\d{3,5}[\s.\-]?\d{4,6}(?!\d)"""
+    )
+
     private val KNOWN_SKILLS = listOf(
         "Figma", "UI/UX", "UX Research", "Wireframing", "Prototyping", "Design Systems",
         "Adobe XD", "Sketch", "Product Design", "Interaction Design", "User Flows",
@@ -122,6 +133,40 @@ object ApifyNormalizer {
     }
 
     /**
+     * Extracts the best recruiter / WhatsApp / HR contact phone number from raw job text (0 credits).
+     * Rejects year ranges (2024-2026), salary figures, and short IDs.
+     */
+    fun extractBestPhoneNumber(text: String): String {
+        if (text.isBlank()) return ""
+        // Strip URLs first so numeric IDs inside URLs are never mistaken for phone numbers
+        val withoutUrls = URL_REGEX.replace(text, " ")
+        val candidates = PHONE_REGEX.findAll(withoutUrls)
+            .map { it.value.trim() }
+            .filter { raw ->
+                val digits = raw.filter { it.isDigit() }
+                if (digits.length !in 10..15) return@filter false
+                // Reject repeated single digits (e.g. 0000000000)
+                if (digits.toSet().size <= 2) return@filter false
+                // Reject 10-digit numbers starting with 0-5 unless they have an explicit '+' country code
+                val hasPlus = raw.startsWith("+")
+                val looksLikeIndianMobile = digits.length == 10 && digits[0] in '6'..'9'
+                val looksLikeIndianWithCode = digits.length == 12 && digits.startsWith("91") && digits[2] in '6'..'9'
+                hasPlus || looksLikeIndianMobile || looksLikeIndianWithCode || raw.contains('(') || raw.contains('-')
+            }
+            .distinct()
+            .toList()
+
+        val rawBest = candidates.firstOrNull { it.startsWith("+") } ?: candidates.firstOrNull() ?: return ""
+        val digitsOnly = rawBest.filter { it.isDigit() }
+        return when {
+            rawBest.startsWith("+") -> "+$digitsOnly"
+            digitsOnly.length == 10 && digitsOnly[0] in '6'..'9' -> "+91 $digitsOnly"
+            digitsOnly.length == 12 && digitsOnly.startsWith("91") -> "+91 ${digitsOnly.drop(2)}"
+            else -> rawBest.take(24)
+        }
+    }
+
+    /**
      * Extracts a direct career/ATS application page URL from raw text (0 credits).
      */
     fun extractCareerUrl(text: String, fallbackUrl: String = ""): String {
@@ -141,6 +186,96 @@ object ApifyNormalizer {
             return fallbackUrl
         }
         return ""
+    }
+
+    /**
+     * Extracts application forms (Google Forms, Typeform, Tally), community/forum links (Reddit, Discord, Telegram, WhatsApp),
+     * career websites, or direct Naukri/Indeed apply URLs.
+     */
+    fun extractApplicationOrForumUrl(text: String, fallbackUrl: String = ""): String {
+        val urls = URL_REGEX.findAll(text)
+            .map { it.value.trimEnd('.', ',', ';', ')', ']') }
+            .distinct()
+            .toList()
+
+        // 1. Prefer direct application forms & forums first
+        val formOrForum = urls.firstOrNull { url ->
+            val lower = url.lowercase()
+            FORM_OR_FORUM_URL_CUES.any { cue -> cue in lower }
+        }
+        if (!formOrForum.isNullOrBlank()) return formOrForum
+
+        // 2. Next prefer company career / ATS pages
+        val career = extractCareerUrl(text, fallbackUrl)
+        if (career.isNotBlank()) return career
+
+        // 3. Fallback to any valid job posting URL (e.g. Naukri / Indeed / company link)
+        return fallbackUrl.trim().ifBlank { urls.firstOrNull().orEmpty() }
+    }
+
+    fun classifyLinkKind(url: String): String {
+        val lower = url.lowercase()
+        return when {
+            "docs.google.com/forms" in lower || "forms.gle" in lower || "typeform" in lower || "tally.so" in lower || "airtable.com" in lower || "jotform" in lower -> "Apply Form"
+            "reddit.com" in lower || "discord" in lower || "t.me/" in lower || "telegram" in lower || "whatsapp.com" in lower || "wa.me/" in lower || "forum" in lower || "community." in lower -> "Forum / Group"
+            "naukri.com" in lower -> "Naukri Job"
+            "indeed.com" in lower -> "Indeed Job"
+            CAREER_URL_CUES.any { it in lower } -> "Career Website"
+            else -> "Job Link"
+        }
+    }
+
+    /**
+     * Builds a real, ready-to-open or Apify-ready Naukri.com search URL from the user's filters.
+     */
+    fun buildNaukriSearchUrl(
+        jobProfile: String,
+        location: String,
+        experience: String,
+        sortBy: com.example.data.SortOption,
+    ): String {
+        val roleSlug = jobProfile.trim().ifBlank { "software-engineer" }
+            .substringBefore(",")
+            .lowercase()
+            .replace(Regex("""[^a-z0-9]+"""), "-")
+            .trim('-')
+            .ifBlank { "jobs" }
+        val locSlug = location.trim()
+            .substringBefore(",")
+            .lowercase()
+            .replace(Regex("""[^a-z0-9]+"""), "-")
+            .trim('-')
+        val path = if (locSlug.isNotBlank() && locSlug != "remote") {
+            "$roleSlug-jobs-in-$locSlug"
+        } else {
+            "$roleSlug-jobs"
+        }
+        val minExp = Regex("""(\d+)""").find(experience)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val params = mutableListOf<String>()
+        if (minExp != null) params.add("experience=$minExp")
+        if (sortBy == com.example.data.SortOption.DATE) params.add("sort=date")
+        val query = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
+        return "https://www.naukri.com/$path$query"
+    }
+
+    /**
+     * Builds a real, ready-to-open or Apify-ready Indeed search URL from the user's filters.
+     */
+    fun buildIndeedSearchUrl(
+        jobProfile: String,
+        location: String,
+        sortBy: com.example.data.SortOption,
+    ): String {
+        val role = java.net.URLEncoder.encode(jobProfile.trim().ifBlank { "Software Engineer" }, "UTF-8")
+        val loc = location.trim().ifBlank { "India" }
+        val encodedLoc = java.net.URLEncoder.encode(loc, "UTF-8")
+        val host = if ("india" in loc.lowercase() || loc.lowercase() in setOf("bengaluru", "bangalore", "mumbai", "delhi", "ncr", "pune", "hyderabad", "noida", "gurgaon", "chennai")) {
+            "https://in.indeed.com"
+        } else {
+            "https://www.indeed.com"
+        }
+        val sortParam = if (sortBy == com.example.data.SortOption.DATE) "&sort=date" else ""
+        return "$host/jobs?q=$role&l=$encodedLoc$sortParam"
     }
 
     fun extractSkills(text: String): List<String> {

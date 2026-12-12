@@ -62,6 +62,7 @@ import com.example.data.ZohoAuthMode
 import com.example.data.ZohoCredentials
 import com.example.data.ZohoRegion
 import com.example.engine.ZohoMailService
+import com.example.security.NetworkSecurityValidator
 import com.example.ui.theme.SemanticDanger
 import com.example.ui.theme.SemanticSuccess
 import com.example.ui.theme.SemanticWarning
@@ -76,7 +77,7 @@ fun SettingsApiKeysHub(
     testingApifyId: String?,
     isZohoTesting: Boolean,
     isExtraKeyTesting: Boolean,
-    onSaveActorIds: (String, String, String, String) -> Unit,
+    onSaveActorIds: (String, String, String, String, String) -> Unit,
     onAddApifyAccount: (String, String) -> Unit,
     onTestApifyAccount: (String) -> Unit,
     onSetActiveApifyAccount: (String) -> Unit,
@@ -103,6 +104,7 @@ fun SettingsApiKeysHub(
     var actorLiPosts by remember(preferences.linkedinPostsActorId) { mutableStateOf(preferences.linkedinPostsActorId) }
     var actorLiJobs by remember(preferences.linkedinJobsActorId) { mutableStateOf(preferences.linkedinJobsActorId) }
     var actorNaukri by remember(preferences.naukriJobsActorId) { mutableStateOf(preferences.naukriJobsActorId) }
+    var actorIndeed by remember(preferences.indeedJobsActorId) { mutableStateOf(preferences.indeedJobsActorId) }
     var actorGoogle by remember(preferences.googleSearchActorId) { mutableStateOf(preferences.googleSearchActorId) }
 
     // Zoho states
@@ -339,6 +341,13 @@ fun SettingsApiKeysHub(
                 modifier = Modifier.fillMaxWidth(),
             )
             OutlinedTextField(
+                value = actorIndeed,
+                onValueChange = { actorIndeed = it },
+                label = { Text("Indeed Jobs Actor") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
                 value = actorGoogle,
                 onValueChange = { actorGoogle = it },
                 label = { Text("Google Search Snippet Actor") },
@@ -346,7 +355,7 @@ fun SettingsApiKeysHub(
                 modifier = Modifier.fillMaxWidth(),
             )
             FilledTonalButton(
-                onClick = { onSaveActorIds(actorLiPosts, actorLiJobs, actorNaukri, actorGoogle) },
+                onClick = { onSaveActorIds(actorLiPosts, actorLiJobs, actorNaukri, actorIndeed, actorGoogle) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("Normalize & Save Actor IDs")
@@ -638,7 +647,11 @@ fun SettingsApiKeysHub(
                             if (zohoRedirectUri.isBlank()) zohoRedirectUri = redirectToUse
                             onSaveZohoOAuth(zohoRegion, zohoClientId, zohoClientSecret, redirectToUse)
                             val authUrl = onBuildZohoAuthUrl(zohoRegion, zohoClientId, redirectToUse)
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))) }
+                            if (NetworkSecurityValidator.isSafeBrowserUrl(authUrl) &&
+                                authUrl.startsWith("https://accounts.zoho.")
+                            ) {
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authUrl))) }
+                            }
                         },
                         enabled = zohoClientId.isNotBlank() && hasSecretReady,
                         modifier = Modifier

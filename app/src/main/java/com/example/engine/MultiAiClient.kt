@@ -3,6 +3,7 @@ package com.example.engine
 import android.util.Log
 import com.example.data.AiProviderProfile
 import com.example.data.AiProviderType
+import com.example.security.NetworkSecurityValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,7 +13,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
@@ -25,6 +25,8 @@ class MultiAiClient {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -51,9 +53,15 @@ class MultiAiClient {
         maxTokens: Int = 1800,
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val apiKey = profile.apiKey.trim()
+            val apiKey = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(profile.apiKey)
             if (apiKey.isBlank()) {
                 return@withContext Result.failure(IllegalArgumentException("API key is missing for ${profile.label}."))
+            }
+            NetworkSecurityValidator.validatePublicHttpsUrl(profile.effectiveBaseUrl).getOrElse { err ->
+                return@withContext Result.failure(err)
+            }
+            NetworkSecurityValidator.validateModelIdentifier(profile.effectiveModel).getOrElse { err ->
+                return@withContext Result.failure(err)
             }
             val mergedSystem = listOf(systemPrompt.trim(), profile.systemPersona.trim())
                 .filter { it.isNotBlank() }
@@ -77,8 +85,9 @@ class MultiAiClient {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "Provider ${profile.label} (${profile.providerType}) failed", e)
-            Result.failure(e)
+            val safeMsg = NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "AI provider request failed.")
+            Log.w(TAG, "Provider ${profile.label} (${profile.providerType}) failed: $safeMsg")
+            Result.failure(IllegalStateException(safeMsg))
         }
     }
 
@@ -91,9 +100,8 @@ class MultiAiClient {
         maxTokens: Int,
     ): String {
         val base = profile.effectiveBaseUrl.trimEnd('/')
-        val model = profile.effectiveModel.trim()
-        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-        val url = "$base/models/$model:generateContent?key=$encodedKey"
+        val model = NetworkSecurityValidator.validateModelIdentifier(profile.effectiveModel).getOrThrow()
+        val url = "$base/models/$model:generateContent"
 
         val bodyJson = JSONObject().apply {
             if (systemPrompt.isNotBlank()) {
@@ -122,6 +130,7 @@ class MultiAiClient {
         val request = Request.Builder()
             .url(url)
             .post(bodyJson.toString().toRequestBody(jsonMediaType))
+            .header("x-goog-api-key", apiKey)
             .header("Content-Type", "application/json")
             .build()
 
@@ -238,7 +247,7 @@ class MultiAiClient {
     }
 
     private fun extractApiError(rawBody: String): String {
-        return try {
+        val raw = try {
             val obj = JSONObject(rawBody)
             obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
                 ?: obj.optString("message").takeIf { it.isNotBlank() }
@@ -246,6 +255,7 @@ class MultiAiClient {
         } catch (_: Exception) {
             rawBody.take(160)
         }
+        return NetworkSecurityValidator.redactSecrets(raw)
     }
 
     private fun stripCodeFences(raw: String): String {

@@ -47,6 +47,8 @@ class ApifyService {
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -134,6 +136,8 @@ class ApifyService {
         accounts: List<ApifyAccount>,
         rawActorId: String,
         form: CampaignFormState,
+        aiRewrittenQuery: String? = null,
+        customPayloadOverride: JSONObject? = null,
         onAccountOutOfCredits: suspend (String) -> Unit,
         onActiveAccountSwitched: suspend (String) -> Unit,
     ): Result<ApifyRunResult> = withContext(Dispatchers.IO) {
@@ -146,7 +150,8 @@ class ApifyService {
             return@withContext Result.failure(IllegalStateException("Add at least one active Apify account in Connections & Settings."))
         }
 
-        val inputJson = buildCampaignInputPayload(form)
+        val baseInput = buildCampaignInputPayload(form, aiRewrittenQuery)
+        val inputJson = mergeCustomPayload(baseInput, customPayloadOverride)
         val failoverNotes = mutableListOf<String>()
 
         for ((index, account) in orderedAccounts.withIndex()) {
@@ -380,16 +385,23 @@ class ApifyService {
         }
     }
 
-    private fun buildCampaignInputPayload(form: CampaignFormState): JSONObject {
-        val titles = form.jobTitles.trim().ifBlank { "Software Engineer" }
+    fun buildCampaignInputPayload(
+        form: CampaignFormState,
+        aiRewrittenQuery: String? = null,
+    ): JSONObject {
+        val titles = aiRewrittenQuery?.trim().orEmpty().ifBlank {
+            form.jobTitles.trim().ifBlank { "Software Engineer" }
+        }
         val location = form.location.trim().ifBlank { "India" }
         val sortParam = if (form.sortBy == SortOption.DATE) "date" else "relevance"
 
         return when (form.source) {
             JobSourcePlatform.LINKEDIN_POSTS -> {
-                val expanded = ApifyNormalizer.buildExpandedLinkedInPostsQuery(
-                    titles, location, form.experienceLevel
-                )
+                val expanded = if (!aiRewrittenQuery.isNullOrBlank()) {
+                    aiRewrittenQuery.trim()
+                } else {
+                    ApifyNormalizer.buildExpandedLinkedInPostsQuery(titles, location, form.experienceLevel)
+                }
                 JSONObject().apply {
                     put("keyword", expanded)
                     put("keywords", expanded)
@@ -408,14 +420,33 @@ class ApifyService {
                 put("rows", form.scrapeLimit)
                 put("maxItems", form.scrapeLimit)
             }
-            JobSourcePlatform.NAUKRI_JOBS -> JSONObject().apply {
-                put("keyword", titles)
-                put("keywords", titles)
-                put("location", location)
-                put("experience", form.experienceLevel)
-                put("sortBy", sortParam)
-                put("maxItems", form.scrapeLimit)
-                put("limit", form.scrapeLimit)
+            JobSourcePlatform.NAUKRI_JOBS -> {
+                val naukriUrl = ApifyNormalizer.buildNaukriSearchUrl(titles, location, form.experienceLevel, form.sortBy)
+                JSONObject().apply {
+                    put("keyword", titles)
+                    put("keywords", titles)
+                    put("location", location)
+                    put("experience", form.experienceLevel)
+                    put("sortBy", sortParam)
+                    put("maxItems", form.scrapeLimit)
+                    put("limit", form.scrapeLimit)
+                    put("startUrls", JSONArray().put(JSONObject().put("url", naukriUrl)))
+                }
+            }
+            JobSourcePlatform.INDEED_JOBS -> {
+                val indeedUrl = ApifyNormalizer.buildIndeedSearchUrl(titles, location, form.sortBy)
+                val countryCode = if ("india" in location.lowercase() || location.lowercase() in setOf("bengaluru", "bangalore", "mumbai", "delhi", "pune", "hyderabad", "noida", "gurgaon", "chennai")) "IN" else "US"
+                JSONObject().apply {
+                    put("position", titles)
+                    put("country", countryCode)
+                    put("location", location)
+                    put("maxItems", form.scrapeLimit)
+                    put("sortBy", sortParam)
+                    put("parseCompanyDetails", true)
+                    put("saveOnlyUniqueItems", true)
+                    put("followApplyRedirects", false)
+                    put("startUrls", JSONArray().put(JSONObject().put("url", indeedUrl)))
+                }
             }
             JobSourcePlatform.DIRECT_LOOKUP -> JSONObject().apply {
                 put("queries", titles)
@@ -423,6 +454,19 @@ class ApifyService {
                 put("maxPagesPerQuery", 1)
             }
         }
+    }
+
+    fun mergeCustomPayload(base: JSONObject, override: JSONObject?): JSONObject {
+        val merged = JSONObject(base.toString())
+        if (override == null) return merged
+        val keys = override.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key.isNotBlank() && !override.isNull(key)) {
+                merged.put(key, override.get(key))
+            }
+        }
+        return merged
     }
 
     private fun orderAccountsForFailover(accounts: List<ApifyAccount>): List<ApifyAccount> {

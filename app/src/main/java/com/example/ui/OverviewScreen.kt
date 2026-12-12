@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Create
@@ -53,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -68,6 +72,8 @@ import com.example.data.LeadStatus
 import com.example.data.OutreachQueueState
 import com.example.data.SortOption
 import com.example.data.WorkspacePreferences
+import com.example.engine.ApifyNormalizer
+import com.example.security.NetworkSecurityValidator
 import com.example.ui.theme.LocalDesignTokens
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RelayCard
@@ -514,15 +520,19 @@ private fun CampaignLauncherCard(
     onLaunchCampaign: () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
+    val context = LocalContext.current
     RelayCard(verticalSpacing = 12.dp) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             listOf(
                 JobSourcePlatform.LINKEDIN_POSTS,
                 JobSourcePlatform.LINKEDIN_JOBS,
                 JobSourcePlatform.NAUKRI_JOBS,
+                JobSourcePlatform.INDEED_JOBS,
             ).forEach { src ->
                 FilterChip(
                     selected = form.source == src,
@@ -534,9 +544,7 @@ private fun CampaignLauncherCard(
                             style = MaterialTheme.typography.labelLarge,
                         )
                     },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("source_chip_${src.name.lowercase()}"),
+                    modifier = Modifier.testTag("source_chip_${src.name.lowercase()}"),
                 )
             }
         }
@@ -545,7 +553,7 @@ private fun CampaignLauncherCard(
             value = form.quickPrompt,
             onValueChange = { v -> onUpdateForm { it.copy(quickPrompt = v) } },
             label = { Text("Quick prompt (optional)") },
-            placeholder = { Text("Find 20 Product Designer roles in India for 1-2 yrs") },
+            placeholder = { Text("Find 20 Product Designer roles on Indeed or Naukri in India for 1-2 yrs") },
             trailingIcon = {
                 TextButton(
                     onClick = onAutoFillPrompt,
@@ -571,7 +579,7 @@ private fun CampaignLauncherCard(
         OutlinedTextField(
             value = form.jobTitles,
             onValueChange = { v -> onUpdateForm { it.copy(jobTitles = v) } },
-            label = { Text("Job Title(s)") },
+            label = { Text("Job Profile / Title(s)") },
             placeholder = { Text("UI/UX Designer, Product Designer") },
             singleLine = true,
             modifier = Modifier
@@ -600,6 +608,23 @@ private fun CampaignLauncherCard(
             )
         }
 
+        // Quick Experience Presets
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf("Fresher", "1-2 years", "2-4 years", "5+ years").forEach { exp ->
+                FilterChip(
+                    selected = form.experienceLevel.equals(exp, ignoreCase = true),
+                    onClick = { onUpdateForm { it.copy(experienceLevel = exp) } },
+                    shape = tokens.chipShape,
+                    label = { Text(exp, style = MaterialTheme.typography.labelMedium) },
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -620,6 +645,29 @@ private fun CampaignLauncherCard(
             }
         }
 
+        // How Much to Scrape Quick Presets
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "Scrape",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            listOf(10, 20, 50, 100).forEach { count ->
+                FilterChip(
+                    selected = form.scrapeLimit == count,
+                    onClick = { onUpdateForm { it.copy(scrapeLimit = count) } },
+                    shape = tokens.chipShape,
+                    label = { Text("$count jobs") },
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -630,7 +678,7 @@ private fun CampaignLauncherCard(
                     val n = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
                     onUpdateForm { it.copy(scrapeLimit = n.coerceIn(0, 100)) }
                 },
-                label = { Text("Scrape") },
+                label = { Text("Scrape Count") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.weight(1f),
@@ -656,6 +704,46 @@ private fun CampaignLauncherCard(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.weight(1f),
+            )
+        }
+
+        // Direct Live Filtered Naukri & Indeed Search Links
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            AssistChip(
+                onClick = {
+                    val url = ApifyNormalizer.buildNaukriSearchUrl(
+                        form.jobTitles.ifBlank { "UI/UX Designer" },
+                        form.location.ifBlank { "India" },
+                        form.experienceLevel,
+                        form.sortBy,
+                    )
+                    if (NetworkSecurityValidator.isSafeBrowserUrl(url)) {
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    }
+                },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                label = { Text("Live Naukri Link") },
+                modifier = Modifier.testTag("overview_naukri_link_chip"),
+            )
+            AssistChip(
+                onClick = {
+                    val url = ApifyNormalizer.buildIndeedSearchUrl(
+                        form.jobTitles.ifBlank { "UI/UX Designer" },
+                        form.location.ifBlank { "India" },
+                        form.sortBy,
+                    )
+                    if (NetworkSecurityValidator.isSafeBrowserUrl(url)) {
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    }
+                },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                label = { Text("Live Indeed Link") },
+                modifier = Modifier.testTag("overview_indeed_link_chip"),
             )
         }
 

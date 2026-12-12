@@ -4,7 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material3.AssistChip
@@ -67,6 +73,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +85,7 @@ import com.example.data.AiTrainerMessage
 import com.example.data.AiTrainingProfile
 import com.example.data.BUILT_IN_FIREBASE_AI_ID
 import com.example.data.ResumeRecord
+import com.example.data.TrainerAttachment
 import com.example.data.WorkspacePreferences
 import com.example.ui.theme.SemanticSuccess
 
@@ -87,11 +96,11 @@ private enum class TrainerStudioTab(val label: String) {
 }
 
 private val QUICK_TEACH_STARTERS = listOf(
+    "When scraping Apify (Naukri/Indeed/LinkedIn), prioritize product startups & direct hiring posts, and filter out unpaid internships or coaching agencies.",
+    "Learn this Apify Actor JSON rule: keep maxItems within my scrape cap and include remote or hybrid roles in India.",
     "Always keep my cold emails under 110 words and lead with measurable portfolio impact.",
     "Remember: I'm targeting UI/UX & Product Designer roles, 1-2 years experience, India or Remote.",
-    "My availability: Immediate joiner, open to hybrid/remote, happy to share case studies on a quick call.",
     "Test: Write a short recruiter outreach email for a Product Designer role at Swiggy using my current brain.",
-    "Critique my uploaded resume and suggest 3 stronger bullet points I should add to my knowledge base.",
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -99,11 +108,15 @@ private val QUICK_TEACH_STARTERS = listOf(
 fun AiTrainerScreen(
     trainingProfile: AiTrainingProfile,
     trainerMessages: List<AiTrainerMessage>,
+    pendingAttachments: List<TrainerAttachment>,
     preferences: WorkspacePreferences,
     resumes: List<ResumeRecord>,
     aiProviders: List<AiProviderProfile>,
     isAiBusy: Boolean,
     onSendChatMessage: (messageText: String, providerIdOverride: String?) -> Unit,
+    onAttachImage: (Uri) -> Unit,
+    onAttachFile: (Uri) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
     onClearChat: () -> Unit,
     onUpdateTrainingProfile: ((AiTrainingProfile) -> AiTrainingProfile) -> Unit,
     onAddManualRule: (String) -> Unit,
@@ -294,9 +307,13 @@ fun AiTrainerScreen(
             when (activeTabIndex) {
                 0 -> TrainerChatTab(
                     messages = trainerMessages,
+                    pendingAttachments = pendingAttachments,
                     isAiBusy = isAiBusy,
                     selectedEngineId = selectedEngineId,
                     onSendMessage = { text -> onSendChatMessage(text, selectedEngineId) },
+                    onAttachImage = onAttachImage,
+                    onAttachFile = onAttachFile,
+                    onRemoveAttachment = onRemoveAttachment,
                     onRemoveRule = onRemoveRule,
                 )
                 1 -> TrainerInstructionsTab(
@@ -326,13 +343,31 @@ fun AiTrainerScreen(
 @Composable
 private fun TrainerChatTab(
     messages: List<AiTrainerMessage>,
+    pendingAttachments: List<TrainerAttachment>,
     isAiBusy: Boolean,
     selectedEngineId: String,
     onSendMessage: (String) -> Unit,
+    onAttachImage: (Uri) -> Unit,
+    onAttachFile: (Uri) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
     onRemoveRule: (String) -> Unit,
 ) {
     var draftText by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
+
+    // Zero-permission Photo Picker for images/screenshots (Play Policy compliant)
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) onAttachImage(uri)
+    }
+
+    // Zero-permission SAF Document Picker for Apify JSON/CSV/TXT/PDF files
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onAttachFile(uri)
+    }
 
     LaunchedEffect(messages.size, isAiBusy) {
         val target = (messages.size + if (isAiBusy) 1 else 0 - 1).coerceAtLeast(0)
@@ -382,7 +417,7 @@ private fun TrainerChatTab(
                                     strokeWidth = 2.dp,
                                 )
                                 Text(
-                                    text = "Learning & drafting response…",
+                                    text = "Analyzing & saving to AI Brain…",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -393,7 +428,7 @@ private fun TrainerChatTab(
             }
         }
 
-        // Quick-Teach Starter Prompts Strip
+        // Quick-Teach Starter Prompts Strip (includes Apify query/JSON/filter training)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -402,11 +437,11 @@ private fun TrainerChatTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             val labels = listOf(
+                "Teach Apify lead filter",
+                "Train Apify Actor JSON",
                 "Set email length & style",
                 "Teach target roles",
-                "Save availability",
                 "Test: Draft Swiggy pitch",
-                "Critique my resume",
             )
             labels.forEachIndexed { idx, chipLabel ->
                 AssistChip(
@@ -433,7 +468,69 @@ private fun TrainerChatTab(
             }
         }
 
-        // Bottom Multi-Line Composer
+        // Pending Image / File Attachments Strip
+        if (pendingAttachments.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                pendingAttachments.forEach { att ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 6.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (att.isImage && att.bitmap != null) {
+                                Image(
+                                    bitmap = att.bitmap.asImageBitmap(),
+                                    contentDescription = att.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(6.dp)),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Description,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Text(
+                                text = att.displayName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 150.dp),
+                            )
+                            IconButton(
+                                onClick = { onRemoveAttachment(att.id) },
+                                modifier = Modifier.size(24.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove attachment",
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom Multi-Line Composer with Image & File Share Buttons
         Surface(
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 2.dp,
@@ -443,17 +540,47 @@ private fun TrainerChatTab(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+                IconButton(
+                    onClick = {
+                        imagePicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    enabled = !isAiBusy,
+                    modifier = Modifier.testTag("trainer_attach_image_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = "Share image or screenshot for AI training",
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        filePicker.launch(
+                            arrayOf("application/json", "text/*", "application/pdf", "text/csv", "*/*")
+                        )
+                    },
+                    enabled = !isAiBusy,
+                    modifier = Modifier.testTag("trainer_attach_file_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AttachFile,
+                        contentDescription = "Attach Apify JSON, CSV, TXT, or PDF file",
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 OutlinedTextField(
                     value = draftText,
                     onValueChange = { draftText = it },
                     placeholder = {
                         Text(
                             text = if (selectedEngineId == BUILT_IN_FIREBASE_AI_ID) {
-                                "Teach a rule, paste notes, or test a pitch…"
+                                "Train Apify rules, share screenshots/files, or test…"
                             } else {
                                 "Chat & train with selected AI engine…"
                             },
@@ -470,14 +597,14 @@ private fun TrainerChatTab(
                 FilledIconButton(
                     onClick = {
                         val clean = draftText.trim()
-                        if (clean.isNotBlank() && !isAiBusy) {
+                        if ((clean.isNotBlank() || pendingAttachments.isNotEmpty()) && !isAiBusy) {
                             draftText = ""
                             onSendMessage(clean)
                         }
                     },
-                    enabled = draftText.isNotBlank() && !isAiBusy,
+                    enabled = (draftText.isNotBlank() || pendingAttachments.isNotEmpty()) && !isAiBusy,
                     modifier = Modifier
-                        .size(50.dp)
+                        .size(48.dp)
                         .testTag("trainer_chat_send"),
                 ) {
                     if (isAiBusy) {
@@ -564,6 +691,21 @@ private fun TrainerMessageBubble(
                                 contentDescription = "Copy response",
                                 modifier = Modifier.size(14.dp),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+
+                if (message.attachmentNames.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        message.attachmentNames.forEach { fileName ->
+                            BadgePill(
+                                text = "Attached: $fileName",
+                                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                                contentColor = MaterialTheme.colorScheme.onSurface,
                             )
                         }
                     }

@@ -95,6 +95,7 @@ service cloud.firestore {
              optString(data, 'linkedinPostsActorId', 200) &&
              optString(data, 'linkedinJobsActorId', 200) &&
              optString(data, 'naukriJobsActorId', 200) &&
+             optString(data, 'indeedJobsActorId', 200) &&
              optString(data, 'googleSearchActorId', 200) &&
              optString(data, 'zohoClientId', 200) &&
              optString(data, 'zohoAccountEmail', 200) &&
@@ -127,7 +128,7 @@ service cloud.firestore {
              data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 300 &&
              data.companyName is string && data.companyName.size() <= 200 &&
              data.normalizedCompany is string && data.normalizedCompany.size() <= 200 &&
-             data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'DIRECT_LOOKUP'] &&
+             data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'INDEED_JOBS', 'DIRECT_LOOKUP'] &&
              data.emailSource in ['TEXT', 'CACHE', 'GOOGLE', 'NONE'] &&
              data.status in ['READY', 'CAREER_PAGE', 'FILTERED', 'NO_EMAIL', 'DUPLICATE', 'SENT', 'SKIPPED', 'REPLIED', 'BOUNCED', 'APPLIED_MANUAL'] &&
              optString(data, 'location', 200) &&
@@ -135,7 +136,10 @@ service cloud.firestore {
              optString(data, 'jobUrl', 1000) &&
              optString(data, 'contactName', 150) &&
              optString(data, 'contactEmail', 250) &&
+             optString(data, 'contactPhone', 40) &&
              optString(data, 'careerUrl', 1000) &&
+             optString(data, 'applicationLink', 1000) &&
+             optIntRange(data, 'aiMatchScore', 0, 100) &&
              optStringList(data, 'detectedSkills', 25) &&
              optString(data, 'jobDescription', 15000) &&
              optString(data, 'draftSubject', 300) &&
@@ -174,7 +178,7 @@ service cloud.firestore {
 
     function isValidCampaign(data, userId) {
       return data.userId == userId &&
-             data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'DIRECT_LOOKUP'] &&
+             data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'INDEED_JOBS', 'DIRECT_LOOKUP'] &&
              data.jobTitles is string && data.jobTitles.size() >= 1 && data.jobTitles.size() <= 300 &&
              data.sortBy in ['TOP_MATCH', 'DATE'] &&
              data.scrapeLimit is int && data.scrapeLimit >= 1 && data.scrapeLimit <= 200 &&
@@ -221,7 +225,7 @@ service cloud.firestore {
                            'userId', 'ownerEmail', 'darkTheme', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
                            'dailyGoal', 'cooldownMinutes', 'defaultSortOrder', 'defaultScrapeLimit', 'defaultGoogleCap', 'defaultEmailsCap',
                            'autoDraftAi', 'strictDuplicateGuard', 'confirmBeforeSend', 'includeSocialLinks', 'strictRelevanceFilter',
-                           'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'googleSearchActorId',
+                           'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'indeedJobsActorId', 'googleSearchActorId',
                            'zohoRegion', 'zohoClientId', 'zohoAccountEmail', 'zohoAuthMode',
                            'senderFullName', 'senderEmail', 'senderPhone', 'senderPortfolioUrl',
                            'senderLinkedinUrl', 'senderGithubUrl', 'senderSignature', 'defaultResumeId',
@@ -237,7 +241,7 @@ service cloud.firestore {
                            'ownerEmail', 'darkTheme', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
                            'dailyGoal', 'cooldownMinutes', 'defaultSortOrder', 'defaultScrapeLimit', 'defaultGoogleCap', 'defaultEmailsCap',
                            'autoDraftAi', 'strictDuplicateGuard', 'confirmBeforeSend', 'includeSocialLinks', 'strictRelevanceFilter',
-                           'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'googleSearchActorId',
+                           'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'indeedJobsActorId', 'googleSearchActorId',
                            'zohoRegion', 'zohoClientId', 'zohoAccountEmail', 'zohoAuthMode',
                            'senderFullName', 'senderEmail', 'senderPhone', 'senderPortfolioUrl',
                            'senderLinkedinUrl', 'senderGithubUrl', 'senderSignature', 'defaultResumeId',
@@ -273,7 +277,8 @@ service cloud.firestore {
                          incoming().keys().hasAll(['userId', 'jobTitle', 'companyName', 'normalizedCompany', 'sourcePlatform', 'emailSource', 'status', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly([
                            'userId', 'jobTitle', 'companyName', 'normalizedCompany', 'location', 'experience',
-                           'jobUrl', 'contactName', 'contactEmail', 'careerUrl', 'detectedSkills',
+                           'jobUrl', 'contactName', 'contactEmail', 'contactPhone', 'careerUrl', 'applicationLink',
+                           'aiMatchScore', 'detectedSkills',
                            'jobDescription', 'sourcePlatform', 'emailSource', 'status',
                            'draftSubject', 'draftBody', 'sentMessageId', 'apifyRunId',
                            'createdAt', 'updatedAt'
@@ -286,7 +291,8 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'jobTitle', 'companyName', 'normalizedCompany', 'location', 'experience',
-                           'contactName', 'contactEmail', 'careerUrl', 'detectedSkills',
+                           'contactName', 'contactEmail', 'contactPhone', 'careerUrl', 'applicationLink',
+                           'aiMatchScore', 'detectedSkills',
                            'emailSource', 'status', 'draftSubject', 'draftBody', 'sentMessageId', 'updatedAt'
                          ]);
         allow delete: if isVerifiedOwner(userId) && isValidId(leadId);

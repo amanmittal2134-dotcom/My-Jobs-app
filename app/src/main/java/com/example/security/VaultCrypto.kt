@@ -48,6 +48,7 @@ object VaultCrypto {
 
     fun decrypt(envelope: VaultEnvelope, passphrase: String): String {
         require(passphrase.isNotBlank()) { "Enter your Sync Passphrase to unlock the vault." }
+        require(envelope.iterations in 100_000..1_000_000) { "Unsupported vault iteration count." }
         val salt = Base64.decode(envelope.saltB64, Base64.NO_WRAP)
         val iv = Base64.decode(envelope.ivB64, Base64.NO_WRAP)
         val ciphertext = Base64.decode(envelope.ciphertextB64, Base64.NO_WRAP)
@@ -60,10 +61,18 @@ object VaultCrypto {
     }
 
     private fun deriveKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
-        val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, KEY_LENGTH_BITS)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val keyBytes = factory.generateSecret(spec).encoded
-        spec.clearPassword()
-        return SecretKeySpec(keyBytes, "AES")
+        val chars = passphrase.toCharArray()
+        val spec = PBEKeySpec(chars, salt, iterations, KEY_LENGTH_BITS)
+        val keyBytes = try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            chars.fill('\u0000')
+        }
+        return try {
+            SecretKeySpec(keyBytes, "AES")
+        } finally {
+            keyBytes.fill(0)
+        }
     }
 }

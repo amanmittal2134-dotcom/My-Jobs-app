@@ -23,17 +23,19 @@ data class LoadedPdfResume(
 object PdfResumeExtractor {
 
     private const val MAX_CLOUD_PDF_BYTES = 500_000 // ~666KB Base64 stays safely under Firestore 1MB doc limit
+    private const val MAX_PDF_BYTES = 15_000_000
 
     suspend fun readFromUri(context: Context, uri: Uri): Result<LoadedPdfResume> = withContext(Dispatchers.IO) {
         try {
             val fileName = resolveDisplayName(context, uri) ?: "Resume_${System.currentTimeMillis()}.pdf"
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@withContext Result.failure(Exception("Could not open selected PDF file."))
+            val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                readBoundedBytes(stream, MAX_PDF_BYTES)
+            } ?: return@withContext Result.failure(Exception("Could not open selected PDF file."))
             if (bytes.isEmpty()) {
                 return@withContext Result.failure(Exception("Selected PDF file is empty."))
             }
-            if (bytes.size > 15_000_000) {
-                return@withContext Result.failure(Exception("Resume PDF exceeds the 15 MB limit."))
+            if (!isPdfHeader(bytes)) {
+                return@withContext Result.failure(Exception("Selected file is not a valid PDF document."))
             }
 
             // Persist local copy for reliable attachment even when PDF is >500KB
@@ -57,16 +59,43 @@ object PdfResumeExtractor {
         }
     }
 
+    fun readBoundedBytes(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = stream.read(buf)
+            if (read <= 0) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalArgumentException("File exceeds the ${maxBytes / 1_000_000} MB limit.")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    fun isPdfHeader(bytes: ByteArray): Boolean {
+        if (bytes.size < 5) return false
+        return bytes[0] == '%'.code.toByte() &&
+            bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'D'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[4] == '-'.code.toByte()
+    }
+
     fun getResumeBytes(context: Context, fileName: String, cloudBase64: String): ByteArray? {
-        val localFile = File(resumeDir(context), sanitizeFileName(fileName))
-        if (localFile.exists() && localFile.length() > 0) {
+        val localFile = safeResumeFile(context, fileName) ?: return null
+        if (localFile.exists() && localFile.length() in 1..MAX_PDF_BYTES) {
             return localFile.readBytes()
         }
         if (cloudBase64.isNotBlank()) {
             return try {
                 val decoded = Base64.decode(cloudBase64, Base64.NO_WRAP)
-                saveLocalResumeCopy(context, fileName, decoded)
-                decoded
+                if (decoded.size <= MAX_PDF_BYTES && isPdfHeader(decoded)) {
+                    saveLocalResumeCopy(context, fileName, decoded)
+                    decoded
+                } else null
             } catch (_: Exception) {
                 null
             }
@@ -75,27 +104,39 @@ object PdfResumeExtractor {
     }
 
     fun writeExportableFile(context: Context, fileName: String, bytes: ByteArray): File {
-        val out = File(resumeDir(context), sanitizeFileName(fileName))
+        val out = safeResumeFile(context, fileName)
+            ?: throw SecurityException("Invalid resume file path.")
         out.writeBytes(bytes)
         return out
     }
 
     private fun saveLocalResumeCopy(context: Context, fileName: String, bytes: ByteArray) {
         try {
-            val f = File(resumeDir(context), sanitizeFileName(fileName))
+            val f = safeResumeFile(context, fileName) ?: return
             f.writeBytes(bytes)
         } catch (_: Exception) {
             // Non-fatal
         }
     }
 
+    private fun safeResumeFile(context: Context, fileName: String): File? {
+        val baseDir = resumeDir(context)
+        val candidate = File(baseDir, sanitizeFileName(fileName))
+        val baseCanonical = baseDir.canonicalPath
+        val targetCanonical = candidate.canonicalPath
+        return if (targetCanonical.startsWith(baseCanonical + File.separator)) candidate else null
+    }
+
     private fun resumeDir(context: Context): File =
         File(context.filesDir, "resumes").apply { if (!exists()) mkdirs() }
 
     private fun sanitizeFileName(name: String): String =
-        name.replace(Regex("""[^a-zA-Z0-9._\-]"""), "_").take(120).ifBlank { "resume.pdf" }
+        name.replace(Regex("""[^a-zA-Z0-9._\-]"""), "_")
+            .replace("..", "_")
+            .take(120)
+            .ifBlank { "resume.pdf" }
 
-    private fun resolveDisplayName(context: Context, uri: Uri): String? {
+    fun resolveDisplayName(context: Context, uri: Uri): String? {
         return try {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else null
@@ -108,7 +149,7 @@ object PdfResumeExtractor {
     /**
      * Extracts readable text runs from uncompressed and FlateDecode PDF streams without heavy native libraries.
      */
-    private fun extractReadableTextFromPdf(bytes: ByteArray): String {
+    fun extractReadableTextFromPdf(bytes: ByteArray): String {
         val rawLatin = String(bytes, Charsets.ISO_8859_1)
         val out = StringBuilder()
 

@@ -4,18 +4,22 @@ import android.util.Log
 import com.example.data.AiProviderProfile
 import com.example.data.AiTrainerMessage
 import com.example.data.AiTrainingProfile
+import com.example.data.CampaignFormState
 import com.example.data.JobLead
 import com.example.data.JobSourcePlatform
 import com.example.data.ResumeRecord
+import com.example.data.TrainerAttachment
 import com.example.data.WorkspacePreferences
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
@@ -48,13 +52,29 @@ data class TrainingChatResult(
     val reply: String,
     val learnedRules: List<String>,
     val engineLabel: String,
+    val apifyInstructionsUpdate: String = "",
+    val knowledgeUpdate: String = "",
+)
+
+data class AiApifyRunPlan(
+    val rewrittenQuery: String,
+    val customPayloadJson: String,
+    val rationale: String,
+)
+
+data class AiLeadEvaluation(
+    val index: Int,
+    val keep: Boolean,
+    val score: Int,
+    val reason: String,
 )
 
 /**
  * Unified AI orchestration service.
  * Injects the user's synced AiTrainingProfile (master instructions, tone, custom prompts,
- * knowledge base, and chat-learned rules) into every AI task.
- * Routes to user-configured external AI providers with automatic failover to built-in Firebase AI Logic.
+ * knowledge base, and chat-learned rules) into every AI task—including live Apify scraping
+ * (query rewriting, Actor JSON payload adaptation, post-scrape lead filtering/scoring)
+ * and multimodal image/file training in AI Trainer Chat.
  */
 class RelayDeskAiService(
     private val multiAiClient: MultiAiClient = MultiAiClient(),
@@ -67,9 +87,33 @@ class RelayDeskAiService(
             "experienceLevel" to Schema.string(description = "Experience range such as 1-2 years, Fresher, 3-5 years"),
             "scrapeLimit" to Schema.integer(description = "Number of jobs requested between 5 and 100"),
             "source" to Schema.enumeration(
-                values = listOf("LINKEDIN_POSTS", "LINKEDIN_JOBS", "NAUKRI_JOBS"),
+                values = listOf("LINKEDIN_POSTS", "LINKEDIN_JOBS", "NAUKRI_JOBS", "INDEED_JOBS"),
                 description = "Most fitting job source platform"
             ),
+        )
+    )
+
+    private val apifyPlanSchema = Schema.obj(
+        properties = mapOf(
+            "rewrittenQuery" to Schema.string(description = "Refined, high-signal search query or keywords tailored to the user's AI training, resume skills, and target role"),
+            "customPayloadJson" to Schema.string(description = "Optional raw JSON object string of extra or overridden Apify Actor input keys (e.g. {\"maxItems\": 25}) or empty string {} if default schema is sufficient"),
+            "rationale" to Schema.string(description = "Short 1-sentence summary of how trained instructions adapted this Apify run"),
+        )
+    )
+
+    private val leadFilterSchema = Schema.obj(
+        properties = mapOf(
+            "evaluations" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "index" to Schema.integer(description = "0-based index of the lead in the input batch"),
+                        "keep" to Schema.boolean(description = "true if lead matches candidate profile and trained rules, false to filter out"),
+                        "score" to Schema.integer(description = "Match score from 0 to 100"),
+                        "reason" to Schema.string(description = "Brief 6-12 word reason for the score"),
+                    )
+                ),
+                description = "Evaluation for every lead index in the batch"
+            )
         )
     )
 
@@ -96,15 +140,17 @@ class RelayDeskAiService(
             "reply" to Schema.string(description = "Helpful conversational response to the user in the AI Training Studio"),
             "learnedRules" to Schema.array(
                 items = Schema.string(),
-                description = "0 to 4 concise permanent training rules, preferences, facts, or instructions newly taught by the user in this message; empty if none were taught"
+                description = "0 to 4 concise permanent training rules, preferences, facts, or Apify rules newly taught by the user or extracted from shared images/files; empty if none were taught"
             ),
+            "apifyInstructionsUpdate" to Schema.string(description = "Optional concise Apify query, Actor JSON input schema, or job-filtering instruction learned from this turn or shared Apify screenshot/file; empty string if none"),
+            "knowledgeUpdate" to Schema.string(description = "Optional concise career fact, project detail, or dataset note extracted from shared files/images to save to the knowledge base; empty string if none"),
         )
     )
 
-    private fun structuredConfig(schema: Schema, level: ThinkingLevel) = generationConfig {
+    private fun structuredConfig(schema: Schema, level: ThinkingLevel, maxTokens: Int = 4096) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = schema
-        maxOutputTokens = 4096
+        maxOutputTokens = maxTokens
         thinkingConfig = thinkingConfig { thinkingLevel = level }
     }
 
@@ -118,6 +164,18 @@ class RelayDeskAiService(
     }
     private val fallbackCampaignModel by lazy {
         Firebase.ai.generativeModel(FALLBACK_MODEL, structuredConfig(campaignPromptSchema, ThinkingLevel.MINIMAL))
+    }
+    private val primaryApifyPlanModel by lazy {
+        Firebase.ai.generativeModel(PRIMARY_MODEL, structuredConfig(apifyPlanSchema, ThinkingLevel.LOW))
+    }
+    private val fallbackApifyPlanModel by lazy {
+        Firebase.ai.generativeModel(FALLBACK_MODEL, structuredConfig(apifyPlanSchema, ThinkingLevel.MINIMAL))
+    }
+    private val primaryLeadFilterModel by lazy {
+        Firebase.ai.generativeModel(PRIMARY_MODEL, structuredConfig(leadFilterSchema, ThinkingLevel.LOW, maxTokens = 8192))
+    }
+    private val fallbackLeadFilterModel by lazy {
+        Firebase.ai.generativeModel(FALLBACK_MODEL, structuredConfig(leadFilterSchema, ThinkingLevel.MINIMAL, maxTokens = 8192))
     }
     private val primaryResumeModel by lazy {
         Firebase.ai.generativeModel(PRIMARY_MODEL, structuredConfig(resumeProfileSchema, ThinkingLevel.LOW))
@@ -159,9 +217,9 @@ class RelayDeskAiService(
             val trainingHint = buildTrainingContextBlock(training, training?.jobFilterPrompt.orEmpty())
             val prompt = """
                 Parse this job search request into strict JSON with keys:
-                {"jobTitles": "...", "location": "...", "experienceLevel": "...", "scrapeLimit": 20, "source": "LINKEDIN_POSTS|LINKEDIN_JOBS|NAUKRI_JOBS"}
+                {"jobTitles": "...", "location": "...", "experienceLevel": "...", "scrapeLimit": 20, "source": "LINKEDIN_POSTS|LINKEDIN_JOBS|NAUKRI_JOBS|INDEED_JOBS"}
                 If location is omitted, default to "India". If scrape limit is omitted, default to 20.
-                If the user mentions Naukri choose NAUKRI_JOBS; if they mention LinkedIn jobs choose LINKEDIN_JOBS; otherwise default to LINKEDIN_POSTS.
+                If the user mentions Indeed choose INDEED_JOBS; if they mention Naukri choose NAUKRI_JOBS; if they mention LinkedIn jobs choose LINKEDIN_JOBS; otherwise default to LINKEDIN_POSTS.
                 $trainingHint
                 Request: $naturalLanguagePrompt
             """.trimIndent()
@@ -191,6 +249,152 @@ class RelayDeskAiService(
         } catch (e: Exception) {
             Log.e(TAG, "parseQuickPrompt failed", e)
             Result.failure(Exception(e.localizedMessage ?: "Could not parse campaign prompt."))
+        }
+    }
+
+    /**
+     * Uses the user's trained AI Brain (master instructions, Apify/jobFilterPrompt, learned rules,
+     * knowledge base, and resume skills) to rewrite the Apify search query and optionally adapt
+     * custom Actor JSON input fields before starting an Apify run.
+     */
+    suspend fun buildAiApifyRunPlan(
+        actorId: String,
+        form: CampaignFormState,
+        training: AiTrainingProfile?,
+        resume: ResumeRecord?,
+        selectedProvider: AiProviderProfile? = null,
+    ): Result<AiApifyRunPlan> {
+        return try {
+            val trainingBlock = buildTrainingContextBlock(training, training?.jobFilterPrompt.orEmpty())
+            val prompt = """
+                You are RelayDesk's live Apify Campaign Planner. Adapt the upcoming Apify Actor run using the user's trained AI Brain and candidate profile.
+                Return STRICT JSON:
+                {
+                  "rewrittenQuery": "Refined job search query or keywords optimized for this source and Actor (never leave blank; stay clean and relevant)",
+                  "customPayloadJson": "Valid JSON object string of additional or overridden Apify Actor input keys ONLY if the user's training specifies custom Actor fields/filters (otherwise return \"{}\")",
+                  "rationale": "1 short sentence explaining how trained rules adapted the query or payload"
+                }
+
+                TARGET APIFY RUN:
+                - Actor ID: $actorId
+                - Source Platform: ${form.source.name} (${form.source.label})
+                - Job Profile / Titles: ${form.jobTitles}
+                - Location: ${form.location}
+                - Experience: ${form.experienceLevel}
+                - Sort Preference: ${form.sortBy.label}
+                - Scrape Limit: ${form.scrapeLimit}
+
+                CANDIDATE RESUME SKILLS:
+                ${resume?.extractedSkills?.take(15)?.joinToString(", ").orEmpty().ifBlank { "(none)" }}
+
+                $trainingBlock
+            """.trimIndent()
+
+            val (jsonStr, _) = executeStructuredWithRouter(
+                selectedProvider = selectedProvider,
+                systemPrompt = "Return valid raw JSON matching {rewrittenQuery, customPayloadJson, rationale}.",
+                prompt = prompt,
+                primary = primaryApifyPlanModel,
+                fallback = fallbackApifyPlanModel,
+            )
+            val obj = JSONObject(jsonStr)
+            Result.success(
+                AiApifyRunPlan(
+                    rewrittenQuery = obj.optString("rewrittenQuery").trim().ifBlank { form.jobTitles.trim() },
+                    customPayloadJson = obj.optString("customPayloadJson").trim(),
+                    rationale = obj.optString("rationale").trim(),
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "buildAiApifyRunPlan failed; falling back to default Apify query", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * AI post-scrape lead filtering & 0-100 match scoring using the user's trained AI Brain and resume.
+     * Runs right after Apify finishes and BEFORE spending Google lookup credits.
+     */
+    suspend fun filterAndScoreScrapedLeads(
+        leads: List<JobLead>,
+        form: CampaignFormState,
+        training: AiTrainingProfile?,
+        resume: ResumeRecord?,
+        selectedProvider: AiProviderProfile? = null,
+    ): Result<Map<Int, AiLeadEvaluation>> {
+        if (leads.isEmpty()) return Result.success(emptyMap())
+        return try {
+            val trainingBlock = buildTrainingContextBlock(training, training?.jobFilterPrompt.orEmpty())
+            val batch = leads.take(45)
+            val compactLeads = batch.mapIndexed { idx, l ->
+                buildString {
+                    append("[$idx] Title=${l.jobTitle.take(100)}")
+                    if (l.companyName.isNotBlank()) append(" | Company=${l.companyName.take(60)}")
+                    if (l.location.isNotBlank()) append(" | Loc=${l.location.take(50)}")
+                    if (l.experience.isNotBlank()) append(" | Exp=${l.experience.take(35)}")
+                    if (l.contactEmail.isNotBlank()) append(" | Email=yes")
+                    if (l.contactPhone.isNotBlank()) append(" | Phone=yes")
+                    if (l.jobDescription.isNotBlank()) append(" | Desc=${l.jobDescription.replace('\n', ' ').take(220)}")
+                }
+            }.joinToString("\n")
+
+            val prompt = """
+                Evaluate and score each scraped job lead below against the user's target filters, resume, and AI training instructions.
+                Return STRICT JSON:
+                {"evaluations": [{"index": 0, "keep": true, "score": 88, "reason": "Strong role & experience match"}]}
+                Rules:
+                - Score every index from 0 to ${batch.lastIndex} on a 0..100 scale.
+                - Set keep=false for clear spam, unrelated roles, agencies/courses if user excludes them, or major experience mismatches.
+                - Honor all user-trained Apify & job filter rules strictly.
+
+                CAMPAIGN FILTERS:
+                - Job Profile: ${form.jobTitles}
+                - Location: ${form.location}
+                - Experience: ${form.experienceLevel}
+                - Sort Mode: ${form.sortBy.label}
+
+                CANDIDATE RESUME:
+                - Summary: ${resume?.candidateSummary.orEmpty().take(400)}
+                - Skills: ${resume?.extractedSkills?.take(18)?.joinToString(", ").orEmpty()}
+
+                $trainingBlock
+
+                SCRAPED LEADS:
+                $compactLeads
+            """.trimIndent()
+
+            val (jsonStr, _) = executeStructuredWithRouter(
+                selectedProvider = selectedProvider,
+                systemPrompt = "Return valid raw JSON with key 'evaluations' containing {index, keep, score, reason} objects.",
+                prompt = prompt,
+                primary = primaryLeadFilterModel,
+                fallback = fallbackLeadFilterModel,
+            )
+            val obj = JSONObject(jsonStr)
+            val arr = obj.optJSONArray("evaluations")
+            val resultMap = mutableMapOf<Int, AiLeadEvaluation>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val idx = item.optInt("index", -1)
+                    if (idx in batch.indices) {
+                        resultMap[idx] = AiLeadEvaluation(
+                            index = idx,
+                            keep = item.optBoolean("keep", true),
+                            score = item.optInt("score", 60).coerceIn(0, 100),
+                            reason = item.optString("reason").trim().take(120),
+                        )
+                    }
+                }
+            }
+            Result.success(resultMap)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "filterAndScoreScrapedLeads failed; keeping leads with heuristic fallback", e)
+            Result.failure(e)
         }
     }
 
@@ -365,8 +569,8 @@ class RelayDeskAiService(
 
     /**
      * Interactive AI Trainer Chat: lets the user train their RelayDesk AI naturally by writing
-     * instructions, preferences, career facts, or testing sample drafts.
-     * Automatically extracts any new permanent training rules into `learnedRules`.
+     * instructions, sharing Apify screenshots/images, or uploading JSON/CSV/PDF/TXT files.
+     * Automatically extracts permanent rules, Apify instructions, and knowledge updates.
      */
     suspend fun sendTrainingChatMessage(
         userMessage: String,
@@ -375,9 +579,10 @@ class RelayDeskAiService(
         resume: ResumeRecord?,
         prefs: WorkspacePreferences,
         selectedProvider: AiProviderProfile? = null,
+        attachments: List<TrainerAttachment> = emptyList(),
     ): Result<TrainingChatResult> {
-        if (userMessage.isBlank()) {
-            return Result.failure(IllegalArgumentException("Type an instruction, rule, or test prompt to train your AI."))
+        if (userMessage.isBlank() && attachments.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Type an instruction or attach an image/file to train your AI."))
         }
         return try {
             val trainingBlock = buildTrainingContextBlock(training, "")
@@ -385,17 +590,43 @@ class RelayDeskAiService(
                 val who = if (m.fromUser) "USER" else "AI"
                 "$who: ${m.text.take(600)}"
             }
+            val fileContextBlock = buildString {
+                val textAttachments = attachments.filter { !it.isImage && it.extractedText.isNotBlank() }
+                if (textAttachments.isNotEmpty()) {
+                    appendLine("SHARED FILES / APIFY DATA ATTACHED BY USER:")
+                    textAttachments.forEach { file ->
+                        appendLine("--- File: ${file.displayName} (${file.mimeType}) ---")
+                        appendLine(file.extractedText.take(12_000))
+                        appendLine("--- End File ---")
+                    }
+                }
+                val imageAttachments = attachments.filter { it.isImage && it.bitmap != null }
+                if (imageAttachments.isNotEmpty()) {
+                    appendLine("SHARED IMAGES ATTACHED (${imageAttachments.size}): ${imageAttachments.joinToString(", ") { it.displayName }}")
+                    appendLine("Inspect the attached image(s) carefully—if they show Apify Actor input schemas, JSON configs, scraped job results, Naukri/Indeed filters, or resume screenshots, extract actionable rules and Apify instructions.")
+                }
+            }.trim()
+
+            val effectiveUserMessage = userMessage.trim().ifBlank {
+                "Analyze the attached image(s)/file(s) and extract any Apify Actor input schema rules, lead filtering rules, or career facts to train my RelayDesk AI."
+            }
+
             val prompt = """
-                You are RelayDesk's personal AI Coach & Trainer. The user trains you here by writing naturally—giving you rules, tone preferences, bio/project facts, salary/availability preferences, email style rules, or asking you to test-draft an email/pitch using everything you've learned.
+                You are RelayDesk's personal AI Coach, Apify Trainer & Career Brain. The user trains you here by writing naturally or sharing images/screenshots and files (Apify Actor JSON schemas, scraped datasets, CSVs, PDFs, job specs, resumes).
 
                 Return STRICT JSON:
                 {
-                  "reply": "Your clear, helpful, conversational reply. If the user taught you new rules, briefly confirm what you learned and how you'll apply it. If they asked for a test email, pitch, or resume critique, deliver it immediately using all trained instructions + resume context.",
-                  "learnedRules": ["Concise, standalone rule or fact to remember permanently (max 180 chars each). Return [] ONLY if the user did not teach any new persistent preference, rule, or career fact."]
+                  "reply": "Your clear, helpful, conversational reply. Confirm what you learned from their text, images, or files and how you'll apply it to Apify scraping, lead scoring, and outreach.",
+                  "learnedRules": ["0 to 4 concise permanent training rules (max 180 chars each). Return [] if none."],
+                  "apifyInstructionsUpdate": "Concise Apify query rewriting, custom Actor JSON keys, or job-filtering instruction learned from this turn/image/file (or empty string \"\" if none).",
+                  "knowledgeUpdate": "Concise career fact, project detail, or structured note extracted from attached files/images to store in knowledge base (or empty string \"\" if none)."
                 }
 
                 CURRENT AI BRAIN & TRAINED MEMORY:
                 $trainingBlock
+
+                CURRENT APIFY / JOB FILTER PROMPT:
+                ${training.jobFilterPrompt.ifBlank { "(none yet)" }}
 
                 ACTIVE RESUME & PROFILE:
                 - Candidate: ${prefs.senderFullName.ifBlank { resume?.candidateName ?: "Not set yet" }}
@@ -406,20 +637,37 @@ class RelayDeskAiService(
                 - Resume Skills: ${resume?.extractedSkills?.joinToString(", ").orEmpty()}
                 - Resume Excerpt: ${resume?.extractedText?.take(2500).orEmpty()}
 
+                $fileContextBlock
+
                 RECENT TRAINING CHAT:
                 ${historySnippet.ifBlank { "(Start of training session)" }}
 
                 LATEST USER MESSAGE:
-                ${userMessage.trim()}
+                $effectiveUserMessage
             """.trimIndent()
 
-            val (jsonStr, engineLabel) = executeStructuredWithRouter(
-                selectedProvider = selectedProvider,
-                systemPrompt = "You are a personal AI trainer inside RelayDesk. Return strict JSON with 'reply' (string) and 'learnedRules' (array of strings).",
-                prompt = prompt,
-                primary = primaryTrainingChatModel,
-                fallback = fallbackTrainingChatModel,
-            )
+            val imageBitmaps = attachments.mapNotNull { if (it.isImage) it.bitmap else null }
+            val (jsonStr, engineLabel) = if (imageBitmaps.isNotEmpty()) {
+                // Multimodal vision analysis always routes through built-in Firebase AI Logic
+                val multimodalContent = content {
+                    text(prompt)
+                    imageBitmaps.forEach { bmp -> image(bmp) }
+                }
+                val raw = streamMultimodalStructuredJson(
+                    primary = primaryTrainingChatModel,
+                    fallback = fallbackTrainingChatModel,
+                    input = multimodalContent,
+                )
+                raw to "Firebase AI Vision ($PRIMARY_MODEL)"
+            } else {
+                executeStructuredWithRouter(
+                    selectedProvider = selectedProvider,
+                    systemPrompt = "You are a personal AI & Apify trainer inside RelayDesk. Return strict JSON with 'reply', 'learnedRules', 'apifyInstructionsUpdate', and 'knowledgeUpdate'.",
+                    prompt = prompt,
+                    primary = primaryTrainingChatModel,
+                    fallback = fallbackTrainingChatModel,
+                )
+            }
 
             val obj = JSONObject(jsonStr)
             val replyText = obj.optString("reply").ifBlank { "Got it — I've noted your guidance." }
@@ -438,6 +686,8 @@ class RelayDeskAiService(
                     reply = replyText,
                     learnedRules = rules,
                     engineLabel = engineLabel,
+                    apifyInstructionsUpdate = obj.optString("apifyInstructionsUpdate").trim().take(1200),
+                    knowledgeUpdate = obj.optString("knowledgeUpdate").trim().take(1500),
                 )
             )
         } catch (e: TimeoutCancellationException) {
@@ -573,6 +823,23 @@ class RelayDeskAiService(
             buffer.toString()
         }
         if (raw.isBlank()) throw IllegalStateException("AI model returned an empty response.")
+        return raw
+    }
+
+    private suspend fun streamMultimodalStructuredJson(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        input: Content,
+    ): String {
+        val raw = runWithFallback(primary, fallback) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(input).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) buffer.append(delta)
+            }
+            buffer.toString()
+        }
+        if (raw.isBlank()) throw IllegalStateException("AI vision model returned an empty response.")
         return raw
     }
 

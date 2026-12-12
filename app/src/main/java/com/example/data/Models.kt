@@ -1,5 +1,6 @@
 package com.example.data
 
+import android.graphics.Bitmap
 import androidx.annotation.Keep
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
@@ -10,6 +11,7 @@ enum class JobSourcePlatform(val label: String, val badgeLabel: String) {
     LINKEDIN_POSTS("LinkedIn Posts", "LI Posts"),
     LINKEDIN_JOBS("LinkedIn Jobs", "LI Jobs"),
     NAUKRI_JOBS("Naukri Jobs", "Naukri"),
+    INDEED_JOBS("Indeed Jobs", "Indeed"),
     DIRECT_LOOKUP("Direct Lookup", "Direct");
 
     companion object {
@@ -49,8 +51,8 @@ enum class LeadStatus(val label: String) {
 }
 
 enum class SortOption(val label: String) {
-    TOP_MATCH("Top Match"),
-    DATE("Date");
+    TOP_MATCH("Top Matched"),
+    DATE("Latest");
 
     companion object {
         fun fromRaw(raw: String?): SortOption =
@@ -118,6 +120,7 @@ data class WorkspacePreferences(
     val linkedinPostsActorId: String = "apimaestro~linkedin-posts-search-scraper-no-cookies",
     val linkedinJobsActorId: String = "curious_coder~linkedin-jobs-scraper",
     val naukriJobsActorId: String = "easyapi~naukri-jobs-scraper",
+    val indeedJobsActorId: String = "misceres~indeed-scraper",
     val googleSearchActorId: String = "apify~google-search-scraper",
     val zohoRegion: String = "in",
     val zohoClientId: String = "",
@@ -163,7 +166,10 @@ data class JobLead(
     val jobUrl: String = "",
     val contactName: String = "",
     val contactEmail: String = "",
+    val contactPhone: String = "",
     val careerUrl: String = "",
+    val applicationLink: String = "",
+    val aiMatchScore: Int = 0,
     val detectedSkills: List<String> = emptyList(),
     val jobDescription: String = "",
     val sourcePlatform: String = JobSourcePlatform.LINKEDIN_POSTS.name,
@@ -179,6 +185,8 @@ data class JobLead(
     val platformEnum: JobSourcePlatform get() = JobSourcePlatform.fromRaw(sourcePlatform)
     val emailSourceEnum: EmailDiscoverySource get() = EmailDiscoverySource.fromRaw(emailSource)
     val statusEnum: LeadStatus get() = LeadStatus.fromRaw(status)
+    val bestExternalLink: String
+        get() = applicationLink.ifBlank { careerUrl.ifBlank { jobUrl } }
 }
 
 @Keep
@@ -254,12 +262,23 @@ data class AiTrainingProfile(
     @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
+data class TrainerAttachment(
+    val id: String,
+    val displayName: String,
+    val mimeType: String,
+    val isImage: Boolean,
+    val bitmap: Bitmap? = null,
+    val extractedText: String = "",
+    val sizeBytes: Long = 0L,
+)
+
 data class AiTrainerMessage(
     val id: String,
     val fromUser: Boolean,
     val text: String,
     val engineLabel: String = "",
     val learnedRules: List<String> = emptyList(),
+    val attachmentNames: List<String> = emptyList(),
     val timestampMs: Long = System.currentTimeMillis(),
 )
 

@@ -125,7 +125,7 @@ fun SettingsScreen(
     onAssignTaskRoute: (AiTaskType, String) -> Unit,
     onRunPlayground: (String, String, String?) -> Unit,
     onUpdatePreferences: ((WorkspacePreferences) -> WorkspacePreferences) -> Unit,
-    onSaveActorIds: (String, String, String, String) -> Unit,
+    onSaveActorIds: (String, String, String, String, String) -> Unit,
     onAddApifyAccount: (String, String) -> Unit,
     onTestApifyAccount: (String) -> Unit,
     onSetActiveApifyAccount: (String) -> Unit,
