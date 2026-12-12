@@ -22,7 +22,7 @@ jobs:
 
       - name: Restore google-services.json
         env:
-          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON || vars.GOOGLE_SERVICES_JSON }}
         run: |
           if [ -f app/google-services.json ]; then
             echo "Found app/google-services.json in repository."
