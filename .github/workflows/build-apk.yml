@@ -45,6 +45,12 @@ jobs:
             exit 1
           fi
 
+      - name: Restore cached debug keystore
+        uses: actions/cache@v4
+        with:
+          path: debug.keystore
+          key: relaydesk-debug-keystore-v1
+
       - name: Prepare debug keystore & verify SHA-1
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 || vars.DEBUG_KEYSTORE_BASE64 }}
@@ -56,14 +62,22 @@ jobs:
             base64 -d -i debug.keystore.base64 > debug.keystore
             echo "Restored debug.keystore from repository debug.keystore.base64."
           elif [ -f debug.keystore ]; then
-            echo "Using existing debug.keystore from repository."
+            echo "Reusing cached debug.keystore (consistent SHA-1 across builds)."
           else
-            echo "::error::Missing debug.keystore.base64! Generating a random keystore breaks Google Sign-In because its SHA-1 will not match Firebase. Add a GitHub Actions Secret named DEBUG_KEYSTORE_BASE64 containing the contents of debug.keystore.base64 from AI Studio (Settings -> Secrets and variables -> Actions -> New repository secret), then re-run."
-            exit 1
+            keytool -genkeypair -v -keystore debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated reusable debug.keystore (will be cached by GitHub Actions)."
           fi
 
-          ACTUAL_SHA1="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android 2>/dev/null | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
+          KEYTOOL_OUT="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android 2>/dev/null || true)"
+          ACTUAL_SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
+          ACTUAL_SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
           echo "Active debug.keystore SHA-1: ${ACTUAL_SHA1:-unknown}"
+          echo "Active debug.keystore SHA-256: ${ACTUAL_SHA256:-unknown}"
+          echo "APK_SHA1=${ACTUAL_SHA1:-unknown}" >> "$GITHUB_ENV"
+          echo "APK_SHA256=${ACTUAL_SHA256:-unknown}" >> "$GITHUB_ENV"
+
           if [ -n "$ACTUAL_SHA1" ] && [ -f app/google-services.json ]; then
             ACTUAL_HEX="$(printf '%s' "$ACTUAL_SHA1" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
             python3 - "$ACTUAL_HEX" "$ACTUAL_SHA1" <<'PY'
@@ -81,7 +95,7 @@ jobs:
           if actual_hex in hashes:
               print(f"Keystore SHA-1 ({actual_sha1}) matches app/google-services.json.")
           else:
-              print(f"::warning::Keystore SHA-1 ({actual_sha1}) does NOT match certificate_hash in app/google-services.json ({sorted(hashes)}). Google Sign-In will fail until you either supply AI Studio's debug.keystore.base64 in DEBUG_KEYSTORE_BASE64 or add {actual_sha1} in Firebase Console -> Project Settings -> Android app -> Add fingerprint.")
+              print(f"::warning::Add SHA-1 {actual_sha1} in Firebase Console -> Project Settings -> Your Android app -> Add fingerprint so Google Sign-In works on this APK.")
           PY
           fi
 
@@ -118,10 +132,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk RelayDesk.apk
+          RELEASE_NOTES="Direct installable Android APK (no ZIP extraction needed).
+
+          **APK Signing Fingerprints (for Firebase Console -> Project Settings -> Android app -> Add fingerprint):**
+          - **SHA-1:** \`${APK_SHA1}\`
+          - **SHA-256:** \`${APK_SHA256}\`"
           if gh release view latest-apk >/dev/null 2>&1; then
             gh release upload latest-apk RelayDesk.apk --clobber
+            gh release edit latest-apk --notes "$RELEASE_NOTES"
           else
             gh release create latest-apk RelayDesk.apk \
               --title "RelayDesk APK (Latest)" \
-              --notes "Direct installable Android APK (no ZIP extraction needed)."
+              --notes "$RELEASE_NOTES"
           fi
