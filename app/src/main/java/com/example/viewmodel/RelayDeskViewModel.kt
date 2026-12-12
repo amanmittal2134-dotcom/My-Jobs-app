@@ -1292,14 +1292,6 @@ class RelayDeskViewModel(
         }
     }
 
-    fun sendDirectEmail(
-        toEmail: String,
-        subject: String,
-        body: String,
-        attachDefaultResume: Boolean,
-        onComplete: (Boolean) -> Unit,
-    ) = sendFullEmail(toEmail, "", "", subject, body, attachDefaultResume, null, onComplete)
-
     // --- MULTI-ACCOUNT APIFY POOL ---
 
     fun addApifyAccount(label: String, rawToken: String) {

@@ -103,13 +103,6 @@ object PdfResumeExtractor {
         return null
     }
 
-    fun writeExportableFile(context: Context, fileName: String, bytes: ByteArray): File {
-        val out = safeResumeFile(context, fileName)
-            ?: throw SecurityException("Invalid resume file path.")
-        out.writeBytes(bytes)
-        return out
-    }
-
     private fun saveLocalResumeCopy(context: Context, fileName: String, bytes: ByteArray) {
         try {
             val f = safeResumeFile(context, fileName) ?: return

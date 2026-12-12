@@ -89,8 +89,6 @@ enum class AppFontStyle(
     }
 }
 
-val DisplayFontFamily: FontFamily get() = AppFontStyle.SPACE_GROTESK.fontFamily
-val BodyFontFamily: FontFamily get() = AppFontStyle.PLUS_JAKARTA_SANS.fontFamily
 val MonoFontFamily: FontFamily get() = AppFontStyle.JETBRAINS_MONO.fontFamily
 
 fun buildRelayDeskTypography(
@@ -187,5 +185,3 @@ fun buildRelayDeskTypography(
         ),
     )
 }
-
-val RelayDeskTypography: Typography = buildRelayDeskTypography()

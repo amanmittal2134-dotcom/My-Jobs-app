@@ -404,12 +404,7 @@ enum class AiTaskType(
     MAIL_ASSISTANT("Mail Smart Replies", "Generates replies & polishes drafts in Mail"),
     PROMPT_PARSER("Campaign Prompt Parser", "Converts natural language into scraper settings"),
     RESUME_ANALYZER("Resume Skill Extractor", "Extracts skills & summary from uploaded PDFs"),
-    PLAYGROUND_RESEARCH("Company & Role Research", "Multi-purpose AI assistant in AI Studio");
-
-    companion object {
-        fun fromRaw(raw: String?): AiTaskType =
-            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: OUTREACH_WRITER
-    }
+    PLAYGROUND_RESEARCH("Company & Role Research", "Multi-purpose AI assistant in AI Studio"),
 }
 
 data class AiProviderProfile(

@@ -80,12 +80,6 @@ class LocalSecretStore(private val context: Context) {
         updateBundle { it.copy(zohoCredentials = ZohoCredentials()) }
     }
 
-    suspend fun clearAllLocalSecrets() {
-        writeMutex.withLock {
-            context.encryptedSecretsDataStore.edit { it.clear() }
-        }
-    }
-
     private suspend fun writeBundleLocked(bundle: LocalSecretBundle) {
         val json = serializeBundle(bundle)
         val encrypted = encryptString(json)

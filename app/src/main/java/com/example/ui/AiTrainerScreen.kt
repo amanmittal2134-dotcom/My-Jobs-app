@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -46,7 +47,6 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Psychology
-import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -276,7 +276,7 @@ fun AiTrainerScreen(
             TrainerStudioTab.entries.forEachIndexed { idx, tab ->
                 val icon = when (tab) {
                     TrainerStudioTab.CHAT -> Icons.Default.AutoAwesome
-                    TrainerStudioTab.INSTRUCTIONS -> Icons.Default.Rule
+                    TrainerStudioTab.INSTRUCTIONS -> Icons.AutoMirrored.Filled.Rule
                     TrainerStudioTab.RESUME_INFO -> Icons.Default.Description
                 }
                 Tab(

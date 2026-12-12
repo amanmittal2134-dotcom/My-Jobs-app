@@ -157,53 +157,17 @@ enum class SurfaceStyle(
     }
 }
 
-// Crisp Editorial Swiss Neutral Palette (Default)
-val LightBackground = Color(0xFFF8FAFC)
-val LightSurface = Color(0xFFFFFFFF)
-val LightSurfaceVariant = Color(0xFFF1F5F9)
-val LightOnSurface = Color(0xFF0F172A)
-val LightOnSurfaceVariant = Color(0xFF475569)
-val LightOutline = Color(0xFFCBD5E1)
-val LightOutlineVariant = Color(0xFFE2E8F0)
-
-val DarkBackground = Color(0xFF090E1A)
-val DarkSurface = Color(0xFF111827)
-val DarkSurfaceVariant = Color(0xFF1E293B)
-val DarkOnSurface = Color(0xFFF8FAFC)
-val DarkOnSurfaceVariant = Color(0xFF94A3B8)
-val DarkOutline = Color(0xFF334155)
-val DarkOutlineVariant = Color(0xFF1E293B)
-
-// Warm Editorial Palette
+// Warm Editorial Palette overrides used by Theme.kt
 val WarmLightBackground = Color(0xFFFAF6F0)
 val WarmLightSurface = Color(0xFFFFFDF9)
-val WarmLightSurfaceVariant = Color(0xFFF3ECE2)
-val WarmLightOnSurface = Color(0xFF1F1A14)
-val WarmLightOnSurfaceVariant = Color(0xFF62574A)
-val WarmLightOutline = Color(0xFFD6C9B8)
 val WarmLightOutlineVariant = Color(0xFFE8DFD3)
 
 val WarmDarkBackground = Color(0xFF120F0C)
 val WarmDarkSurface = Color(0xFF1B1612)
-val WarmDarkSurfaceVariant = Color(0xFF28211B)
-val WarmDarkOnSurface = Color(0xFFFAF5EE)
-val WarmDarkOnSurfaceVariant = Color(0xFFB7A99A)
-val WarmDarkOutline = Color(0xFF473B31)
 val WarmDarkOutlineVariant = Color(0xFF2C241E)
 
 // Semantic Status Colors
 val SemanticSuccess = Color(0xFF10B981)
-val SemanticSuccessBgLight = Color(0xFFECFDF5)
-val SemanticSuccessBgDark = Color(0xFF064E3B)
-
 val SemanticWarning = Color(0xFFF59E0B)
-val SemanticWarningBgLight = Color(0xFFFFFBEB)
-val SemanticWarningBgDark = Color(0xFF78350F)
-
 val SemanticDanger = Color(0xFFEF4444)
-val SemanticDangerBgLight = Color(0xFFFEF2F2)
-val SemanticDangerBgDark = Color(0xFF7F1D1D)
-
 val SemanticInfo = Color(0xFF3B82F6)
-val SemanticInfoBgLight = Color(0xFFEFF6FF)
-val SemanticInfoBgDark = Color(0xFF1E3A8A)

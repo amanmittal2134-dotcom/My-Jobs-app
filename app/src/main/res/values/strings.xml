@@ -1,15 +1,10 @@
 <resources>
     <string name="app_name">RelayDesk</string>
-    <string name="tagline">Personal Job Scraper, AI Outreach &amp; Zoho Mail Workspace</string>
     <string name="nav_home">Home</string>
-    <string name="nav_overview">Overview</string>
     <string name="nav_leads">Leads</string>
     <string name="nav_mail">Mail</string>
     <string name="nav_train">AI Train</string>
-    <string name="nav_inbox">Inbox</string>
-    <string name="nav_sent">Sent</string>
     <string name="nav_settings">Settings</string>
-    <string name="action_settings">Connections &amp; Settings</string>
     <string name="sign_in_google">Sign in with Google</string>
     <string name="switch_account">Switch Account</string>
     <string name="access_restricted_title">Access Restricted</string>

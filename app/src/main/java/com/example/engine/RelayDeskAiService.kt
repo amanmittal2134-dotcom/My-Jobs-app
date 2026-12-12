@@ -757,24 +757,28 @@ class RelayDeskAiService(
         if (training == null && taskOverride.isBlank()) return ""
         return buildString {
             appendLine("=== USER AI TRAINING BRAIN ===")
-            if (!training?.writingTone.isNullOrBlank()) {
-                appendLine("Preferred Tone: ${training?.writingTone}")
-            }
-            if (!training?.masterInstructions.isNullOrBlank()) {
-                appendLine("Master Instructions:\n${training?.masterInstructions?.take(3500)}")
+            if (training != null) {
+                if (training.writingTone.isNotBlank()) {
+                    appendLine("Preferred Tone: ${training.writingTone}")
+                }
+                if (training.masterInstructions.isNotBlank()) {
+                    appendLine("Master Instructions:\n${training.masterInstructions.take(3500)}")
+                }
             }
             if (taskOverride.isNotBlank()) {
                 appendLine("Task-Specific Custom Prompt:\n${taskOverride.take(1500)}")
             }
-            if (!training?.avoidPhrases.isNullOrBlank()) {
-                appendLine("Strictly Avoid / Never Say:\n${training?.avoidPhrases?.take(800)}")
-            }
-            if (!training?.trainedRules.isNullOrEmpty()) {
-                appendLine("Learned Training Rules:")
-                training?.trainedRules?.take(30)?.forEach { r -> appendLine("- $r") }
-            }
-            if (!training?.knowledgeBaseText.isNullOrBlank()) {
-                appendLine("Extra Career Knowledge, Projects & Portfolio Context:\n${training?.knowledgeBaseText?.take(4500)}")
+            if (training != null) {
+                if (training.avoidPhrases.isNotBlank()) {
+                    appendLine("Strictly Avoid / Never Say:\n${training.avoidPhrases.take(800)}")
+                }
+                if (training.trainedRules.isNotEmpty()) {
+                    appendLine("Learned Training Rules:")
+                    training.trainedRules.take(30).forEach { r -> appendLine("- $r") }
+                }
+                if (training.knowledgeBaseText.isNotBlank()) {
+                    appendLine("Extra Career Knowledge, Projects & Portfolio Context:\n${training.knowledgeBaseText.take(4500)}")
+                }
             }
             appendLine("=== END AI TRAINING BRAIN ===")
         }.trim()

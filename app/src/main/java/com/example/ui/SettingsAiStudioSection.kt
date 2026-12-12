@@ -167,7 +167,7 @@ fun SettingsAiStudioSection(
                                 text = when {
                                     isFirebaseTesting -> "Verifying live Firestore round-trip..."
                                     firebaseHealth?.connected == true -> "Connected · ${firebaseHealth.latencyMs}ms · $ownerEmail"
-                                    !firebaseHealth?.errorMessage.isNullOrBlank() -> firebaseHealth?.errorMessage.orEmpty()
+                                    !firebaseHealth?.errorMessage.isNullOrBlank() -> firebaseHealth.errorMessage
                                     else -> "Ready · Tap Ping to verify live sync"
                                 },
                                 style = MaterialTheme.typography.bodySmall,

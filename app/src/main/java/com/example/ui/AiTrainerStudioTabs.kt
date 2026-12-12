@@ -20,12 +20,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Rule
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AssistChip
@@ -56,7 +56,6 @@ import androidx.compose.ui.unit.dp
 import com.example.data.AiTrainingProfile
 import com.example.data.ResumeRecord
 import com.example.data.WorkspacePreferences
-import com.example.ui.theme.LocalDesignTokens
 import com.example.ui.theme.RelayCard
 import com.example.ui.theme.RelayPrimaryButton
 
@@ -245,7 +244,7 @@ internal fun TrainerInstructionsTab(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Rule,
+                                imageVector = Icons.AutoMirrored.Filled.Rule,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(20.dp),

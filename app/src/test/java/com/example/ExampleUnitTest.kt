@@ -3,23 +3,15 @@ package com.example
 import com.example.data.ZohoRegion
 import com.example.engine.ZohoMailService
 import com.example.ui.theme.AppFontStyle
-import com.example.ui.theme.BodyFontFamily
-import com.example.ui.theme.DisplayFontFamily
 import com.example.ui.theme.MonoFontFamily
-import com.example.ui.theme.RelayDeskTypography
 import com.example.ui.theme.buildRelayDeskTypography
 import org.junit.Assert.*
 import org.junit.Test
 
 /**
- * Local JVM unit tests for theme initialization and Zoho Server-based OAuth2 handling.
+ * Local JVM unit tests for theme initialization, security validation, scraping normalizers, and Zoho OAuth2 handling.
  */
 class ExampleUnitTest {
-  @Test
-  fun addition_isCorrect() {
-    assertEquals(4, 2 + 2)
-  }
-
   @Test
   fun typographyAndFontsInitializeCleanly() {
     assertEquals(10, AppFontStyle.entries.size)
@@ -27,10 +19,7 @@ class ExampleUnitTest {
       assertNotNull(style.fontFamily)
       assertNotNull(buildRelayDeskTypography(style, 1.0f))
     }
-    assertNotNull(DisplayFontFamily)
-    assertNotNull(BodyFontFamily)
     assertNotNull(MonoFontFamily)
-    assertNotNull(RelayDeskTypography)
   }
 
   @Test
