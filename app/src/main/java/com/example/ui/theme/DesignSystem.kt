@@ -1,11 +1,16 @@
 package com.example.ui.theme
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -23,12 +28,35 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+enum class ThemeMode(
+    val key: String,
+    val label: String,
+) {
+    LIGHT("LIGHT", "Light"),
+    DARK("DARK", "Dark"),
+    SYSTEM("SYSTEM", "System");
+
+    companion object {
+        fun fromKey(key: String?): ThemeMode? =
+            entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+
+        fun resolve(themeModeKey: String?, legacyDarkTheme: Boolean): ThemeMode =
+            fromKey(themeModeKey) ?: if (legacyDarkTheme) DARK else LIGHT
+    }
+}
 
 enum class UiStyle(
     val key: String,
@@ -44,6 +72,14 @@ enum class UiStyle(
         badge = "Google Pixel",
         description = "Borderless tonal surfaces, organic 24dp cards, pill buttons & Android Dynamic Color",
         recommendedFontKey = "PLUS_JAKARTA_SANS",
+        recommendedAccentKey = "BLUE",
+    ),
+    LIQUID_GLASS(
+        key = "LIQUID_GLASS",
+        label = "Liquid Glass",
+        badge = "iOS 26",
+        description = "Translucent water-glass panes, specular light rims, floating glass dock & ambient caustics",
+        recommendedFontKey = "INTER",
         recommendedAccentKey = "BLUE",
     ),
     CUPERTINO_MINIMAL(
@@ -100,6 +136,7 @@ data class RelayDeskDesignTokens(
     val uppercaseSectionLabels: Boolean,
     val monoSectionLabels: Boolean,
     val navBarTopBorder: Boolean,
+    val isLiquidGlass: Boolean = false,
 )
 
 fun designTokensFor(style: UiStyle): RelayDeskDesignTokens = when (style) {
@@ -117,6 +154,22 @@ fun designTokensFor(style: UiStyle): RelayDeskDesignTokens = when (style) {
         uppercaseSectionLabels = false,
         monoSectionLabels = false,
         navBarTopBorder = false,
+    )
+    UiStyle.LIQUID_GLASS -> RelayDeskDesignTokens(
+        style = style,
+        cardShape = RoundedCornerShape(26.dp),
+        innerTileShape = RoundedCornerShape(18.dp),
+        buttonShape = CircleShape,
+        chipShape = CircleShape,
+        cardBorderWidth = 1.15.dp,
+        cardBorderAlpha = 0.72f,
+        useTonalCards = false,
+        cardPadding = 18.dp,
+        sectionSpacing = 14.dp,
+        uppercaseSectionLabels = false,
+        monoSectionLabels = false,
+        navBarTopBorder = false,
+        isLiquidGlass = true,
     )
     UiStyle.CUPERTINO_MINIMAL -> RelayDeskDesignTokens(
         style = style,
@@ -188,6 +241,13 @@ fun shapesFor(style: UiStyle): Shapes = when (style) {
         large = RoundedCornerShape(24.dp),
         extraLarge = RoundedCornerShape(28.dp),
     )
+    UiStyle.LIQUID_GLASS -> Shapes(
+        extraSmall = RoundedCornerShape(10.dp),
+        small = RoundedCornerShape(14.dp),
+        medium = RoundedCornerShape(18.dp),
+        large = RoundedCornerShape(26.dp),
+        extraLarge = RoundedCornerShape(32.dp),
+    )
     UiStyle.CUPERTINO_MINIMAL -> Shapes(
         extraSmall = RoundedCornerShape(6.dp),
         small = RoundedCornerShape(10.dp),
@@ -222,9 +282,216 @@ val LocalDesignTokens = staticCompositionLocalOf {
     designTokensFor(UiStyle.MATERIAL_EXPRESSIVE)
 }
 
+val LocalIsDarkTheme = staticCompositionLocalOf { false }
+
+/**
+ * Ambient water-light caustic backdrop rendered behind all screens when Liquid Glass (iOS 26)
+ * is active, giving translucent glass panes real optical depth in both Light and Dark mode.
+ */
+@Composable
+fun LiquidGlassBackdrop(
+    isDark: Boolean,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+
+        // Base atmospheric water gradient
+        val baseColors = if (isDark) {
+            listOf(
+                Color(0xFF040914),
+                lerp(Color(0xFF081427), accentColor, 0.14f),
+                Color(0xFF060C1A),
+            )
+        } else {
+            listOf(
+                Color(0xFFE7F2FD),
+                lerp(Color(0xFFF3F8FF), accentColor, 0.06f),
+                Color(0xFFE2EEFA),
+            )
+        }
+        drawRect(
+            brush = Brush.verticalGradient(colors = baseColors),
+            size = size,
+        )
+
+        // Upper-left luminous water caustic pool
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = if (isDark) {
+                    listOf(
+                        Color(0xFF38BDF8).copy(alpha = 0.24f),
+                        accentColor.copy(alpha = 0.10f),
+                        Color.Transparent,
+                    )
+                } else {
+                    listOf(
+                        Color(0xFF7DD3FC).copy(alpha = 0.34f),
+                        Color(0xFFBAE6FD).copy(alpha = 0.16f),
+                        Color.Transparent,
+                    )
+                },
+                center = Offset(w * 0.15f, h * 0.10f),
+                radius = w.coerceAtLeast(h) * 0.62f,
+            ),
+            size = size,
+        )
+
+        // Mid-right accent refraction orb
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = if (isDark) {
+                    listOf(
+                        accentColor.copy(alpha = 0.22f),
+                        Color(0xFF1D4ED8).copy(alpha = 0.08f),
+                        Color.Transparent,
+                    )
+                } else {
+                    listOf(
+                        accentColor.copy(alpha = 0.17f),
+                        Color(0xFFE0F2FE).copy(alpha = 0.22f),
+                        Color.Transparent,
+                    )
+                },
+                center = Offset(w * 0.88f, h * 0.42f),
+                radius = w.coerceAtLeast(h) * 0.56f,
+            ),
+            size = size,
+        )
+
+        // Lower-left soft glacier/aqua bloom for the floating glass dock
+        drawRect(
+            brush = Brush.radialGradient(
+                colors = if (isDark) {
+                    listOf(
+                        Color(0xFF22D3EE).copy(alpha = 0.16f),
+                        Color(0xFF6366F1).copy(alpha = 0.08f),
+                        Color.Transparent,
+                    )
+                } else {
+                    listOf(
+                        Color(0xFFFFFFFF).copy(alpha = 0.62f),
+                        Color(0xFF67E8F9).copy(alpha = 0.16f),
+                        Color.Transparent,
+                    )
+                },
+                center = Offset(w * 0.28f, h * 0.88f),
+                radius = w.coerceAtLeast(h) * 0.58f,
+            ),
+            size = size,
+        )
+    }
+}
+
+/**
+ * Reusable refractive iOS Liquid Glass container with translucent frost fill,
+ * soft top-edge internal sheen, and diagonal specular highlight rim.
+ */
+@Composable
+fun LiquidGlassContainer(
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    isDark: Boolean = LocalIsDarkTheme.current,
+    tintColor: Color? = null,
+    highlighted: Boolean = false,
+    elevationShadow: Dp = 0.dp,
+    content: @Composable () -> Unit,
+) {
+    val primary = MaterialTheme.colorScheme.primary
+    val topFill = when {
+        tintColor != null -> lerp(
+            if (isDark) Color(0xFF1B2B44) else Color.White,
+            tintColor,
+            if (isDark) 0.30f else 0.22f,
+        ).copy(alpha = if (isDark) 0.58f else 0.72f)
+        highlighted -> lerp(
+            if (isDark) Color(0xFF1C2D4A) else Color.White,
+            primary,
+            if (isDark) 0.24f else 0.14f,
+        ).copy(alpha = if (isDark) 0.62f else 0.76f)
+        isDark -> Color(0xFF1A2840).copy(alpha = 0.56f)
+        else -> Color.White.copy(alpha = 0.72f)
+    }
+    val bottomFill = when {
+        tintColor != null -> lerp(
+            if (isDark) Color(0xFF0E1728) else Color(0xFFF0F7FF),
+            tintColor,
+            if (isDark) 0.20f else 0.14f,
+        ).copy(alpha = if (isDark) 0.42f else 0.48f)
+        highlighted -> lerp(
+            if (isDark) Color(0xFF101C32) else Color(0xFFEFF6FF),
+            primary,
+            if (isDark) 0.15f else 0.08f,
+        ).copy(alpha = if (isDark) 0.46f else 0.54f)
+        isDark -> Color(0xFF0D1627).copy(alpha = 0.38f)
+        else -> Color(0xFFF2F8FF).copy(alpha = 0.46f)
+    }
+
+    val specularRimBrush = if (isDark) {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = if (highlighted) 0.48f else 0.34f),
+                if (highlighted) primary.copy(alpha = 0.45f) else Color(0xFF7DD3FC).copy(alpha = 0.20f),
+                Color.White.copy(alpha = 0.08f),
+                Color(0xFF38BDF8).copy(alpha = 0.18f),
+            ),
+        )
+    } else {
+        Brush.linearGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.96f),
+                if (highlighted) primary.copy(alpha = 0.42f) else Color(0xFF7DD3FC).copy(alpha = 0.42f),
+                Color.White.copy(alpha = 0.42f),
+                Color.White.copy(alpha = 0.85f),
+            ),
+        )
+    }
+
+    val shadowModifier = if (elevationShadow > 0.dp) {
+        Modifier.shadow(
+            elevation = elevationShadow,
+            shape = shape,
+            ambientColor = if (isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF0F294A).copy(alpha = 0.14f),
+            spotColor = if (isDark) Color.Black.copy(alpha = 0.65f) else Color(0xFF0F294A).copy(alpha = 0.14f),
+        )
+    } else {
+        Modifier
+    }
+
+    Box(
+        modifier = modifier
+            .then(shadowModifier)
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(topFill, bottomFill)))
+            .drawBehind {
+                // Subtle upper water-meniscus reflection gleam
+                drawRect(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = if (isDark) 0.09f else 0.42f),
+                            Color.Transparent,
+                        ),
+                        startY = 0f,
+                        endY = size.height * 0.38f,
+                    ),
+                )
+            }
+            .border(
+                width = if (highlighted) 1.35.dp else 1.1.dp,
+                brush = specularRimBrush,
+                shape = shape,
+            ),
+    ) {
+        content()
+    }
+}
+
 /**
  * Style-aware native container that automatically switches between:
  * - Material 3 borderless tonal containers
+ * - iOS 26 Liquid Glass translucent specular water-glass panes
  * - Cupertino quiet grouped surfaces with 0.5dp hairlines
  * - Linear precision stepped layers
  * - Nothing high-contrast structural frames
@@ -240,6 +507,27 @@ fun RelayCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
+    val padding = contentPadding ?: PaddingValues(tokens.cardPadding)
+
+    if (tokens.isLiquidGlass) {
+        LiquidGlassContainer(
+            shape = tokens.cardShape,
+            modifier = modifier.fillMaxWidth(),
+            tintColor = containerColor,
+            highlighted = highlighted,
+            elevationShadow = if (LocalIsDarkTheme.current) 6.dp else 8.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(padding),
+                verticalArrangement = Arrangement.spacedBy(verticalSpacing),
+                content = content,
+            )
+        }
+        return
+    }
+
     val resolvedColor = containerColor ?: when {
         highlighted -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
         tokens.useTonalCards -> MaterialTheme.colorScheme.surfaceContainerLow
@@ -252,7 +540,6 @@ fun RelayCard(
             BorderStroke(tokens.cardBorderWidth, MaterialTheme.colorScheme.outlineVariant.copy(alpha = tokens.cardBorderAlpha))
         else -> null
     }
-    val padding = contentPadding ?: PaddingValues(tokens.cardPadding)
 
     Surface(
         shape = tokens.cardShape,
@@ -301,7 +588,7 @@ fun RelaySectionLabel(
         Text(
             text = displayTitle,
             style = baseStyle,
-            color = if (tokens.style == UiStyle.MATERIAL_EXPRESSIVE) {
+            color = if (tokens.style == UiStyle.MATERIAL_EXPRESSIVE || tokens.isLiquidGlass) {
                 MaterialTheme.colorScheme.primary
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -327,6 +614,11 @@ fun RelayPrimaryButton(
             containerColor = MaterialTheme.colorScheme.primary,
             contentColor = MaterialTheme.colorScheme.onPrimary,
         ),
+        border = if (tokens.isLiquidGlass) {
+            BorderStroke(1.dp, Color.White.copy(alpha = if (LocalIsDarkTheme.current) 0.28f else 0.55f))
+        } else {
+            null
+        },
         modifier = modifier.heightIn(min = 48.dp),
     ) {
         content()
@@ -345,6 +637,11 @@ fun RelayTonalButton(
         onClick = onClick,
         enabled = enabled,
         shape = tokens.buttonShape,
+        border = if (tokens.isLiquidGlass) {
+            BorderStroke(1.dp, Color.White.copy(alpha = if (LocalIsDarkTheme.current) 0.22f else 0.72f))
+        } else {
+            null
+        },
         modifier = modifier.heightIn(min = 48.dp),
     ) {
         content()

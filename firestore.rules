@@ -72,8 +72,9 @@ service cloud.firestore {
       return data.userId == userId &&
              data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200 &&
              data.darkTheme is bool &&
+             optEnum(data, 'themeMode', ['SYSTEM', 'LIGHT', 'DARK']) &&
              data.accentColor in ['INDIGO', 'EMERALD', 'BLUE', 'AMBER', 'ROSE', 'VIOLET', 'TEAL', 'CORAL', 'CYAN', 'SLATE'] &&
-             optEnum(data, 'uiStyle', ['MATERIAL_EXPRESSIVE', 'CUPERTINO_MINIMAL', 'LINEAR_CRAFT', 'NOTHING_MONO', 'EDITORIAL_PAPER']) &&
+             optEnum(data, 'uiStyle', ['MATERIAL_EXPRESSIVE', 'LIQUID_GLASS', 'CUPERTINO_MINIMAL', 'LINEAR_CRAFT', 'NOTHING_MONO', 'EDITORIAL_PAPER']) &&
              optBool(data, 'dynamicColor') &&
              optEnum(data, 'surfaceStyle', ['DEFAULT', 'AMOLED', 'WARM', 'TINTED']) &&
              optEnum(data, 'fontStyle', ['PLUS_JAKARTA_SANS', 'SPACE_GROTESK', 'INTER', 'OUTFIT', 'DM_SANS', 'MANROPE', 'NUNITO', 'POPPINS', 'MERRIWEATHER', 'JETBRAINS_MONO']) &&
@@ -222,7 +223,7 @@ service cloud.firestore {
                          prefId == 'workspace' &&
                          incoming().keys().hasAll(['userId', 'ownerEmail', 'darkTheme', 'accentColor', 'dailyGoal', 'cooldownMinutes', 'zohoRegion', 'zohoAuthMode', 'createdAt', 'updatedAt']) &&
                          incoming().keys().hasOnly([
-                           'userId', 'ownerEmail', 'darkTheme', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
+                           'userId', 'ownerEmail', 'darkTheme', 'themeMode', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
                            'dailyGoal', 'cooldownMinutes', 'defaultSortOrder', 'defaultScrapeLimit', 'defaultGoogleCap', 'defaultEmailsCap',
                            'autoDraftAi', 'strictDuplicateGuard', 'confirmBeforeSend', 'includeSocialLinks', 'strictRelevanceFilter',
                            'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'indeedJobsActorId', 'googleSearchActorId',
@@ -238,7 +239,7 @@ service cloud.firestore {
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
-                           'ownerEmail', 'darkTheme', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
+                           'ownerEmail', 'darkTheme', 'themeMode', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
                            'dailyGoal', 'cooldownMinutes', 'defaultSortOrder', 'defaultScrapeLimit', 'defaultGoogleCap', 'defaultEmailsCap',
                            'autoDraftAi', 'strictDuplicateGuard', 'confirmBeforeSend', 'includeSocialLinks', 'strictRelevanceFilter',
                            'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'indeedJobsActorId', 'googleSearchActorId',

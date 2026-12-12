@@ -9,10 +9,14 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import com.example.security.findActivity
 
 private fun buildColorScheme(
     darkTheme: Boolean,
@@ -50,6 +54,21 @@ private fun buildColorScheme(
                 baseCHighest = Color(0xFF33363D)
                 baseOutline = Color(0xFF474A52)
                 baseOutlineVar = Color(0xFF2E3138)
+            }
+            UiStyle.LIQUID_GLASS -> {
+                // Deep oceanic dark glass with crisp luminous ink
+                baseBg = Color(0xFF060B16)
+                baseSurf = Color(0xFF121D30)
+                baseSurfVar = Color(0xFF1D2C45)
+                baseOnSurf = Color(0xFFF3F8FF)
+                baseOnSurfVar = Color(0xFFA7BCD6)
+                baseCLowest = Color(0xFF050A14)
+                baseCLow = Color(0xFF111C2F)
+                baseCMid = Color(0xFF17253D)
+                baseCHigh = Color(0xFF1F314F)
+                baseCHighest = Color(0xFF283E63)
+                baseOutline = Color(0xFF47638A)
+                baseOutlineVar = Color(0xFF2B4163)
             }
             UiStyle.CUPERTINO_MINIMAL -> {
                 // Pure iOS dark grouped palette
@@ -128,6 +147,21 @@ private fun buildColorScheme(
                 baseCHighest = Color(0xFFDDE2EB)
                 baseOutline = Color(0xFF747880)
                 baseOutlineVar = Color(0xFFDCE0E8)
+            }
+            UiStyle.LIQUID_GLASS -> {
+                // Crystal glacier light water-glass ramp with sharp dark ink
+                baseBg = Color(0xFFEAF3FD)
+                baseSurf = Color(0xFFF6FAFF)
+                baseSurfVar = Color(0xFFDCEAF9)
+                baseOnSurf = Color(0xFF0C1524)
+                baseOnSurfVar = Color(0xFF475B75)
+                baseCLowest = Color(0xFFFFFFFF)
+                baseCLow = Color(0xFFF2F8FF)
+                baseCMid = Color(0xFFE7F2FE)
+                baseCHigh = Color(0xFFDBEAF9)
+                baseCHighest = Color(0xFFCDE1F5)
+                baseOutline = Color(0xFF7B98B8)
+                baseOutlineVar = Color(0xFFBDD5EE)
             }
             UiStyle.CUPERTINO_MINIMAL -> {
                 // Pure iOS light grouped palette
@@ -333,7 +367,22 @@ fun RelayDeskTheme(
     val shapes = remember(uiStyle) { shapesFor(uiStyle) }
     val tokens = remember(uiStyle) { designTokensFor(uiStyle) }
 
-    CompositionLocalProvider(LocalDesignTokens provides tokens) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = context.findActivity()?.window
+            if (window != null) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !darkTheme
+                controller.isAppearanceLightNavigationBars = !darkTheme
+            }
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalDesignTokens provides tokens,
+        LocalIsDarkTheme provides darkTheme,
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = typography,

@@ -144,15 +144,16 @@ fun AiTrainerScreen(
         }
     }
 
+    val tokens = com.example.ui.theme.LocalDesignTokens.current
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(if (tokens.isLiquidGlass) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.background),
     ) {
         // Integrated Studio Header
         Surface(
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 1.dp,
+            color = if (tokens.isLiquidGlass) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surface,
+            tonalElevation = if (tokens.isLiquidGlass) 0.dp else 1.dp,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(

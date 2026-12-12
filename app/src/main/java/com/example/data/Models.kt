@@ -99,6 +99,7 @@ data class WorkspacePreferences(
     val userId: String = "",
     val ownerEmail: String = "amanmittal2134@gmail.com",
     val darkTheme: Boolean = false,
+    val themeMode: String = "",
     val accentColor: String = "INDIGO",
     val uiStyle: String = "MATERIAL_EXPRESSIVE",
     val dynamicColor: Boolean = false,

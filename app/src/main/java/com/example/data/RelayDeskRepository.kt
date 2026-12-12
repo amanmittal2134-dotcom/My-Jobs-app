@@ -111,6 +111,7 @@ class RelayDeskRepository(
             val sanitized = mapOf<String, Any?>(
                 "ownerEmail" to prefs.ownerEmail.ifBlank { DEFAULT_VERIFIED_OWNER_EMAIL }.take(200),
                 "darkTheme" to prefs.darkTheme,
+                "themeMode" to com.example.ui.theme.ThemeMode.resolve(prefs.themeMode, prefs.darkTheme).key,
                 "accentColor" to com.example.ui.theme.AccentOption.fromKey(prefs.accentColor).key,
                 "uiStyle" to com.example.ui.theme.UiStyle.fromKey(prefs.uiStyle).key,
                 "dynamicColor" to prefs.dynamicColor,

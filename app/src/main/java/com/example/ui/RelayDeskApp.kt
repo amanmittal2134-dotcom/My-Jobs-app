@@ -1,6 +1,10 @@
 package com.example.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -8,9 +12,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Home
@@ -19,7 +28,9 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Work
+import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Settings
@@ -57,11 +68,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
@@ -82,9 +97,13 @@ import com.example.security.isAuthorizedOwner
 import com.example.security.signOutAccount
 import com.example.ui.theme.AccentOption
 import com.example.ui.theme.AppFontStyle
+import com.example.ui.theme.LiquidGlassBackdrop
+import com.example.ui.theme.LiquidGlassContainer
 import com.example.ui.theme.LocalDesignTokens
+import com.example.ui.theme.LocalIsDarkTheme
 import com.example.ui.theme.RelayDeskTheme
 import com.example.ui.theme.SurfaceStyle
+import com.example.ui.theme.ThemeMode
 import com.example.ui.theme.UiStyle
 import com.example.viewmodel.BannerMessage
 import com.example.viewmodel.RelayDeskViewModel
@@ -273,8 +292,16 @@ private fun AuthenticatedWorkspace(
         1 + secretBundle.aiProviders.count { it.enabled && it.apiKey.isNotBlank() }
     }
 
+    val resolvedThemeMode = ThemeMode.resolve(preferences.themeMode, preferences.darkTheme)
+    val systemDark = isSystemInDarkTheme()
+    val isDarkTheme = when (resolvedThemeMode) {
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+        ThemeMode.SYSTEM -> systemDark
+    }
+
     RelayDeskTheme(
-        darkTheme = preferences.darkTheme,
+        darkTheme = isDarkTheme,
         accent = AccentOption.fromKey(preferences.accentColor),
         uiStyle = UiStyle.fromKey(preferences.uiStyle),
         dynamicColor = preferences.dynamicColor,
@@ -283,125 +310,162 @@ private fun AuthenticatedWorkspace(
         fontScale = preferences.fontScale.toFloat(),
     ) {
         val tokens = LocalDesignTokens.current
-        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val useRail = maxWidth >= 700.dp
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (tokens.isLiquidGlass) {
+                LiquidGlassBackdrop(
+                    isDark = isDarkTheme,
+                    accentColor = MaterialTheme.colorScheme.primary,
+                )
+            }
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val useRail = maxWidth >= 700.dp
 
-            Scaffold(
-                contentWindowInsets = WindowInsets.safeDrawing,
-                topBar = {
-                    // Mail (Tab 2), AI Train (Tab 3), and Settings (Tab 4) render their own integrated headers
-                    if (selectedTab == 0 || selectedTab == 1) {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = MaterialTheme.colorScheme.background,
-                            ),
-                            title = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = "RelayDesk",
-                                        style = MaterialTheme.typography.titleLarge,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onBackground,
-                                    )
-                                    Text(
-                                        text = "· ${stringResource(NAV_DESTINATIONS[selectedTab].labelRes)}",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                            },
-                            actions = {
-                                IconButton(
-                                    onClick = { openSettingsCategory(SettingsCategory.AI_STUDIO) },
-                                    modifier = Modifier.testTag("top_ai_studio_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.AutoAwesome,
-                                        contentDescription = "Open Multi-AI Studio",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { openSettingsCategory(SettingsCategory.APPEARANCE) },
-                                    modifier = Modifier.testTag("top_appearance_button"),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Palette,
-                                        contentDescription = "Open Theme & Font Studio",
-                                    )
-                                }
-                            }
-                        )
-                    }
-                },
-                bottomBar = {
-                    if (!useRail) {
-                        Column {
-                            if (tokens.navBarTopBorder) {
-                                HorizontalDivider(
-                                    thickness = tokens.cardBorderWidth.coerceAtLeast(0.5.dp),
-                                    color = MaterialTheme.colorScheme.outlineVariant,
-                                )
-                            }
-                            NavigationBar(
-                                containerColor = if (tokens.useTonalCards) {
-                                    MaterialTheme.colorScheme.surfaceContainerLow
-                                } else {
-                                    MaterialTheme.colorScheme.surface
-                                },
-                                tonalElevation = 0.dp,
-                            ) {
-                                NAV_DESTINATIONS.forEachIndexed { index, dest ->
-                                    val selected = selectedTab == index
-                                    val badgeCount = when (index) {
-                                        1 -> readyLeadsCount
-                                        2 -> unreadMailCount
-                                        3 -> aiTrainingProfile.trainedRules.size
-                                        else -> 0
+                Scaffold(
+                    containerColor = if (tokens.isLiquidGlass) Color.Transparent else MaterialTheme.colorScheme.background,
+                    contentWindowInsets = WindowInsets.safeDrawing,
+                    topBar = {
+                        // Mail (Tab 2), AI Train (Tab 3), and Settings (Tab 4) render their own integrated headers
+                        if (selectedTab == 0 || selectedTab == 1) {
+                            TopAppBar(
+                                colors = TopAppBarDefaults.topAppBarColors(
+                                    containerColor = if (tokens.isLiquidGlass) Color.Transparent else MaterialTheme.colorScheme.background,
+                                ),
+                                title = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "RelayDesk",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onBackground,
+                                        )
+                                        Text(
+                                            text = "· ${stringResource(NAV_DESTINATIONS[selectedTab].labelRes)}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
                                     }
-                                    NavigationBarItem(
-                                        selected = selected,
-                                        onClick = { selectedTab = index },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            indicatorColor = if (tokens.style == UiStyle.CUPERTINO_MINIMAL || tokens.style == UiStyle.NOTHING_MONO) {
-                                                androidx.compose.ui.graphics.Color.Transparent
-                                            } else {
-                                                MaterialTheme.colorScheme.secondaryContainer
-                                            },
-                                            selectedIconColor = MaterialTheme.colorScheme.primary,
-                                            selectedTextColor = MaterialTheme.colorScheme.primary,
-                                        ),
-                                        icon = {
-                                            NavIconWithBadge(
-                                                icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                                contentDescription = stringResource(dest.labelRes),
-                                                badgeCount = badgeCount,
-                                            )
+                                },
+                                actions = {
+                                    IconButton(
+                                        onClick = {
+                                            val nextDark = !isDarkTheme
+                                            viewModel.updatePreferences {
+                                                it.copy(
+                                                    darkTheme = nextDark,
+                                                    themeMode = if (nextDark) ThemeMode.DARK.key else ThemeMode.LIGHT.key,
+                                                )
+                                            }
                                         },
-                                        label = { Text(stringResource(dest.labelRes)) },
-                                        modifier = Modifier.testTag(dest.tag),
-                                    )
+                                        modifier = Modifier.testTag("top_theme_mode_toggle"),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isDarkTheme) Icons.Outlined.LightMode else Icons.Outlined.DarkMode,
+                                            contentDescription = if (isDarkTheme) "Switch to Light Mode" else "Switch to Dark Mode",
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { openSettingsCategory(SettingsCategory.AI_STUDIO) },
+                                        modifier = Modifier.testTag("top_ai_studio_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AutoAwesome,
+                                            contentDescription = "Open Multi-AI Studio",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { openSettingsCategory(SettingsCategory.APPEARANCE) },
+                                        modifier = Modifier.testTag("top_appearance_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Palette,
+                                            contentDescription = "Open Theme & Font Studio",
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    },
+                    bottomBar = {
+                        if (!useRail) {
+                            if (tokens.isLiquidGlass) {
+                                LiquidGlassNavigationDock(
+                                    selectedTab = selectedTab,
+                                    readyLeadsCount = readyLeadsCount,
+                                    unreadMailCount = unreadMailCount,
+                                    trainedRulesCount = aiTrainingProfile.trainedRules.size,
+                                    onSelectTab = { selectedTab = it },
+                                )
+                            } else {
+                                Column {
+                                    if (tokens.navBarTopBorder) {
+                                        HorizontalDivider(
+                                            thickness = tokens.cardBorderWidth.coerceAtLeast(0.5.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant,
+                                        )
+                                    }
+                                    NavigationBar(
+                                        containerColor = if (tokens.useTonalCards) {
+                                            MaterialTheme.colorScheme.surfaceContainerLow
+                                        } else {
+                                            MaterialTheme.colorScheme.surface
+                                        },
+                                        tonalElevation = 0.dp,
+                                    ) {
+                                        NAV_DESTINATIONS.forEachIndexed { index, dest ->
+                                            val selected = selectedTab == index
+                                            val badgeCount = when (index) {
+                                                1 -> readyLeadsCount
+                                                2 -> unreadMailCount
+                                                3 -> aiTrainingProfile.trainedRules.size
+                                                else -> 0
+                                            }
+                                            NavigationBarItem(
+                                                selected = selected,
+                                                onClick = { selectedTab = index },
+                                                colors = NavigationBarItemDefaults.colors(
+                                                    indicatorColor = if (tokens.style == UiStyle.CUPERTINO_MINIMAL || tokens.style == UiStyle.NOTHING_MONO) {
+                                                        Color.Transparent
+                                                    } else {
+                                                        MaterialTheme.colorScheme.secondaryContainer
+                                                    },
+                                                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                                                    selectedTextColor = MaterialTheme.colorScheme.primary,
+                                                ),
+                                                icon = {
+                                                    NavIconWithBadge(
+                                                        icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                                        contentDescription = stringResource(dest.labelRes),
+                                                        badgeCount = badgeCount,
+                                                    )
+                                                },
+                                                label = { Text(stringResource(dest.labelRes)) },
+                                                modifier = Modifier.testTag(dest.tag),
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
+                    },
+                    snackbarHost = {
+                        SnackbarHost(hostState = snackbarHostState) { data ->
+                            Snackbar(snackbarData = data)
+                        }
                     }
-                },
-                snackbarHost = {
-                    SnackbarHost(hostState = snackbarHostState) { data ->
-                        Snackbar(snackbarData = data)
-                    }
-                }
-            ) { innerPadding ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                ) {
-                    if (useRail) {
-                        NavigationRail(containerColor = MaterialTheme.colorScheme.surface) {
+                ) { innerPadding ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    ) {
+                        if (useRail) {
+                            NavigationRail(
+                                containerColor = if (tokens.isLiquidGlass) Color.Transparent else MaterialTheme.colorScheme.surface,
+                            ) {
                             Spacer(Modifier.size(8.dp))
                             NAV_DESTINATIONS.forEachIndexed { index, dest ->
                                 val selected = selectedTab == index
@@ -606,12 +670,120 @@ private fun AuthenticatedWorkspace(
         }
     }
 }
+}
+
+@Composable
+private fun LiquidGlassNavigationDock(
+    selectedTab: Int,
+    readyLeadsCount: Int,
+    unreadMailCount: Int,
+    trainedRulesCount: Int,
+    onSelectTab: (Int) -> Unit,
+) {
+    val isDark = LocalIsDarkTheme.current
+    val primary = MaterialTheme.colorScheme.primary
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        LiquidGlassContainer(
+            shape = RoundedCornerShape(32.dp),
+            isDark = isDark,
+            elevationShadow = if (isDark) 14.dp else 12.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NAV_DESTINATIONS.forEachIndexed { index, dest ->
+                    val selected = selectedTab == index
+                    val badgeCount = when (index) {
+                        1 -> readyLeadsCount
+                        2 -> unreadMailCount
+                        3 -> trainedRulesCount
+                        else -> 0
+                    }
+                    val activePillBrush = if (isDark) {
+                        Brush.verticalGradient(
+                            listOf(
+                                primary.copy(alpha = 0.34f),
+                                primary.copy(alpha = 0.16f),
+                            ),
+                        )
+                    } else {
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.88f),
+                                primary.copy(alpha = 0.14f),
+                            ),
+                        )
+                    }
+                    val activeBorder = if (isDark) {
+                        Color.White.copy(alpha = 0.30f)
+                    } else {
+                        Color.White.copy(alpha = 0.96f)
+                    }
+                    val contentColor = if (selected) {
+                        primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 54.dp)
+                            .clip(CircleShape)
+                            .then(
+                                if (selected) {
+                                    Modifier
+                                        .background(activePillBrush)
+                                        .border(1.dp, activeBorder, CircleShape)
+                                } else {
+                                    Modifier
+                                },
+                            )
+                            .clickable { onSelectTab(index) }
+                            .padding(vertical = 6.dp, horizontal = 4.dp)
+                            .testTag(dest.tag),
+                    ) {
+                        NavIconWithBadge(
+                            icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                            contentDescription = stringResource(dest.labelRes),
+                            badgeCount = badgeCount,
+                            tint = contentColor,
+                        )
+                        Text(
+                            text = stringResource(dest.labelRes),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun NavIconWithBadge(
     icon: ImageVector,
     contentDescription: String,
     badgeCount: Int,
+    tint: Color? = null,
 ) {
     if (badgeCount > 0) {
         BadgedBox(
@@ -621,9 +793,17 @@ private fun NavIconWithBadge(
                 }
             }
         ) {
-            Icon(imageVector = icon, contentDescription = contentDescription)
+            if (tint != null) {
+                Icon(imageVector = icon, contentDescription = contentDescription, tint = tint)
+            } else {
+                Icon(imageVector = icon, contentDescription = contentDescription)
+            }
         }
     } else {
-        Icon(imageVector = icon, contentDescription = contentDescription)
+        if (tint != null) {
+            Icon(imageVector = icon, contentDescription = contentDescription, tint = tint)
+        } else {
+            Icon(imageVector = icon, contentDescription = contentDescription)
+        }
     }
 }

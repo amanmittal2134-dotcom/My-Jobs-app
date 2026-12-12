@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -25,6 +26,9 @@ import androidx.compose.material.icons.filled.FormatSize
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.outlined.BrightnessAuto
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -42,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -51,7 +56,9 @@ import com.example.data.WorkspacePreferences
 import com.example.ui.theme.AccentOption
 import com.example.ui.theme.AppFontStyle
 import com.example.ui.theme.LocalDesignTokens
+import com.example.ui.theme.LocalIsDarkTheme
 import com.example.ui.theme.SurfaceStyle
+import com.example.ui.theme.ThemeMode
 import com.example.ui.theme.UiStyle
 import com.example.ui.theme.designTokensFor
 import kotlin.math.roundToInt
@@ -207,25 +214,83 @@ fun SettingsAppearanceSection(
 
         // 2. COLOR, SURFACE & TYPOGRAPHY STUDIO
         SettingsSectionCard(title = "Theme, Colors & Typography", icon = Icons.Default.Palette) {
-            // DARK MODE & COMPACT DENSITY
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Dark Mode", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Switch between Light and Dark palettes",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Switch(
-                    checked = preferences.darkTheme,
-                    onCheckedChange = { dark -> onUpdatePreferences { it.copy(darkTheme = dark) } },
-                    modifier = Modifier.testTag("dark_mode_switch"),
+            val activeThemeMode = ThemeMode.resolve(preferences.themeMode, preferences.darkTheme)
+            val isDarkNow = LocalIsDarkTheme.current
+
+            // APPEARANCE MODE (LIGHT / DARK / SYSTEM)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Appearance Mode", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Switch between Light, Dark, or follow your phone's system theme",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val modeOptions = listOf(
+                        Triple(ThemeMode.LIGHT, "Light", Icons.Outlined.LightMode),
+                        Triple(ThemeMode.DARK, "Dark", Icons.Outlined.DarkMode),
+                        Triple(ThemeMode.SYSTEM, "System", Icons.Outlined.BrightnessAuto),
+                    )
+                    modeOptions.forEach { (mode, label, icon) ->
+                        val selected = activeThemeMode == mode
+                        Surface(
+                            shape = tokens.chipShape,
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = if (tokens.isLiquidGlass) 0.55f else 1f)
+                            },
+                            border = if (selected) {
+                                BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                            } else {
+                                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    onUpdatePreferences {
+                                        it.copy(
+                                            themeMode = mode.key,
+                                            darkTheme = when (mode) {
+                                                ThemeMode.DARK -> true
+                                                ThemeMode.LIGHT -> false
+                                                ThemeMode.SYSTEM -> isDarkNow
+                                            },
+                                        )
+                                    }
+                                }
+                                .testTag("theme_mode_${mode.key.lowercase()}"),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = label,
+                                    tint = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             Row(
@@ -278,8 +343,8 @@ fun SettingsAppearanceSection(
                 ) {
                     rowAccents.forEach { accent ->
                         val selected = activeAccent == accent && !preferences.dynamicColor
-                        val swatchColor = if (preferences.darkTheme) accent.darkPrimary else accent.lightPrimary
-                        val checkTint = if (preferences.darkTheme) accent.darkOnPrimary else accent.lightOnPrimary
+                        val swatchColor = if (isDarkNow) accent.darkPrimary else accent.lightPrimary
+                        val checkTint = if (isDarkNow) accent.darkOnPrimary else accent.lightOnPrimary
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.width(56.dp),
@@ -505,6 +570,7 @@ fun SettingsAppearanceSection(
                         onUpdatePreferences {
                             it.copy(
                                 darkTheme = false,
+                                themeMode = ThemeMode.SYSTEM.key,
                                 uiStyle = UiStyle.MATERIAL_EXPRESSIVE.key,
                                 dynamicColor = false,
                                 accentColor = AccentOption.INDIGO.key,
@@ -529,9 +595,67 @@ fun SettingsAppearanceSection(
 @Composable
 private fun UiStyleMiniPreview(style: UiStyle) {
     val tokens = remember(style) { designTokensFor(style) }
+    val isDark = LocalIsDarkTheme.current
+
+    if (style == UiStyle.LIQUID_GLASS) {
+        val bgBrush = if (isDark) {
+            Brush.linearGradient(listOf(Color(0xFF071428), Color(0xFF0E294B), Color(0xFF081224)))
+        } else {
+            Brush.linearGradient(listOf(Color(0xFFCDE9FE), Color(0xFFEFF7FF), Color(0xFFBAE6FD)))
+        }
+        val glassCardBrush = if (isDark) {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.08f)))
+        } else {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.85f), Color.White.copy(alpha = 0.45f)))
+        }
+        val rimBrush = Brush.linearGradient(
+            listOf(Color.White.copy(alpha = 0.95f), Color(0xFF38BDF8).copy(alpha = 0.45f), Color.White.copy(alpha = 0.4f)),
+        )
+        Box(
+            modifier = Modifier
+                .size(width = 50.dp, height = 56.dp)
+                .clip(tokens.innerTileShape)
+                .background(bgBrush)
+                .border(1.dp, rimBrush, tokens.innerTileShape)
+                .padding(6.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(22.dp)
+                        .clip(tokens.innerTileShape)
+                        .background(glassCardBrush)
+                        .border(0.9.dp, rimBrush, tokens.innerTileShape),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF0EA5E9))
+                        .border(0.75.dp, Color.White.copy(alpha = 0.65f), CircleShape),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.78f)
+                        .height(6.dp)
+                        .clip(CircleShape)
+                        .background(glassCardBrush)
+                        .border(0.75.dp, rimBrush, CircleShape)
+                        .align(Alignment.CenterHorizontally),
+                )
+            }
+        }
+        return
+    }
+
     val (bg, cardBg, accent, line) = when (style) {
         UiStyle.MATERIAL_EXPRESSIVE -> listOf(
             Color(0xFFFBFBFD), Color(0xFFE8EEF8), Color(0xFF2563EB), Color.Transparent
+        )
+        UiStyle.LIQUID_GLASS -> listOf(
+            Color(0xFFEAF3FD), Color(0xFFFFFFFF), Color(0xFF0EA5E9), Color(0xFFBAE6FD)
         )
         UiStyle.CUPERTINO_MINIMAL -> listOf(
             Color(0xFFF2F2F7), Color(0xFFFFFFFF), Color(0xFF007AFF), Color(0xFFD1D1D6)
