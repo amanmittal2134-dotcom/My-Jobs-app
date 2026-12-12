@@ -1,0 +1,1136 @@
+package com.example.engine
+
+import android.util.Base64
+import android.util.Log
+import com.example.data.JobLead
+import com.example.data.LeadStatus
+import com.example.data.MailMessage
+import com.example.data.ZohoAuthMode
+import com.example.data.ZohoCredentials
+import com.example.data.ZohoRegion
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.net.UnknownHostException
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+
+data class ParsedZohoCallback(
+    val code: String = "",
+    val detectedRegion: ZohoRegion? = null,
+    val callbackRedirectUri: String? = null,
+    val oauthError: String = "",
+    val oauthErrorDescription: String = "",
+)
+
+data class ZohoTokenExchangeResult(
+    val accessToken: String,
+    val refreshToken: String,
+    val expiresAtMs: Long,
+    val accountId: String,
+    val accountEmail: String,
+    val resolvedRegion: ZohoRegion,
+    val resolvedRedirectUri: String,
+)
+
+data class ReplySyncMatch(
+    val leadId: String,
+    val newStatus: LeadStatus,
+    val reason: String,
+)
+
+/**
+ * Supports Zoho Mail Server-Based OAuth2 (all 7 regions) AND standard SSL SMTP/IMAP fallback.
+ * Parses every response safely and returns clear human-readable errors.
+ */
+class ZohoMailService {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    fun buildOAuthAuthorizeUrl(
+        region: ZohoRegion,
+        clientId: String,
+        redirectUri: String = DEFAULT_SERVER_REDIRECT_URI,
+    ): String {
+        val scopes = URLEncoder.encode(OAUTH_SCOPES, "UTF-8")
+        val effectiveRedirect = cleanCredential(redirectUri).ifBlank { DEFAULT_SERVER_REDIRECT_URI }
+        val redirect = URLEncoder.encode(effectiveRedirect, "UTF-8")
+        val cleanClientId = URLEncoder.encode(cleanCredential(clientId), "UTF-8")
+        return "${region.accountsBaseUrl}/oauth/v2/auth?scope=$scopes&client_id=$cleanClientId&response_type=code&access_type=offline&prompt=consent&redirect_uri=$redirect"
+    }
+
+    suspend fun exchangeAuthorizationCode(
+        region: ZohoRegion,
+        clientId: String,
+        clientSecret: String,
+        redirectUri: String,
+        rawCodeOrCallbackUrl: String,
+    ): Result<ZohoTokenExchangeResult> = withContext(Dispatchers.IO) {
+        val cleanClientId = cleanCredential(clientId)
+        val cleanClientSecret = cleanCredential(clientSecret)
+        val cleanRedirect = cleanCredential(redirectUri)
+        if (cleanClientId.isBlank() || cleanClientSecret.isBlank()) {
+            return@withContext Result.failure(
+                Exception("Enter both your Zoho Client ID and Client Secret before exchanging the code.")
+            )
+        }
+
+        val parsed = parseOAuthCallbackInput(rawCodeOrCallbackUrl)
+        if (parsed.oauthError.isNotBlank()) {
+            return@withContext Result.failure(
+                Exception(
+                    friendlyZohoError(
+                        code = 400,
+                        errorKey = parsed.oauthError,
+                        detail = parsed.oauthErrorDescription,
+                        redirectUri = parsed.callbackRedirectUri ?: cleanRedirect,
+                        fallback = "Zoho authorization returned an error.",
+                    )
+                )
+            )
+        }
+        if (parsed.code.isBlank()) {
+            return@withContext Result.failure(
+                Exception("No Zoho grant code found. Paste the full redirected URL or the 1000.xxxx code.")
+            )
+        }
+
+        val effectiveRegion = parsed.detectedRegion ?: region
+        val effectiveRedirect = parsed.callbackRedirectUri ?: cleanRedirect
+
+        try {
+            val formBuilder = FormBody.Builder()
+                .add("code", parsed.code)
+                .add("grant_type", "authorization_code")
+                .add("client_id", cleanClientId)
+                .add("client_secret", cleanClientSecret)
+            if (effectiveRedirect.isNotBlank()) {
+                formBuilder.add("redirect_uri", effectiveRedirect)
+            }
+
+            val req = Request.Builder()
+                .url("${effectiveRegion.accountsBaseUrl}/oauth/v2/token")
+                .post(formBuilder.build())
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val json = safeJson(body)
+                val errKey = extractZohoErrorKey(json)
+                val errDetail = extractZohoErrorDetail(json)
+                if (!resp.isSuccessful || json == null || errKey.isNotBlank()) {
+                    return@withContext Result.failure(
+                        Exception(
+                            friendlyZohoError(
+                                code = resp.code,
+                                errorKey = errKey,
+                                detail = errDetail,
+                                redirectUri = effectiveRedirect,
+                                fallback = "Zoho OAuth code exchange failed on .${effectiveRegion.code}.",
+                            )
+                        )
+                    )
+                }
+                val accessToken = json.optString("access_token").trim()
+                val refreshToken = json.optString("refresh_token").trim()
+                val expiresIn = json.optLong("expires_in", 3600L).coerceAtLeast(300L)
+                if (accessToken.isBlank()) {
+                    return@withContext Result.failure(
+                        Exception("Zoho did not return an access token. Verify Client ID, Client Secret, Data Center (.${effectiveRegion.code}), and Redirect URI ($effectiveRedirect).")
+                    )
+                }
+
+                val accountInfo = fetchZohoAccountInfo(effectiveRegion, accessToken).getOrElse { accErr ->
+                    return@withContext Result.failure(accErr)
+                }
+                Result.success(
+                    ZohoTokenExchangeResult(
+                        accessToken = accessToken,
+                        refreshToken = refreshToken,
+                        expiresAtMs = System.currentTimeMillis() + (expiresIn - 120) * 1000L,
+                        accountId = accountInfo.first,
+                        accountEmail = accountInfo.second,
+                        resolvedRegion = effectiveRegion,
+                        resolvedRedirectUri = effectiveRedirect,
+                    )
+                )
+            }
+        } catch (e: SocketTimeoutException) {
+            Result.failure(Exception("Zoho OAuth request timed out. Please retry."))
+        } catch (e: UnknownHostException) {
+            Result.failure(Exception("Cannot reach ${effectiveRegion.accountsBaseUrl}. Check internet access."))
+        } catch (e: Exception) {
+            Log.e(TAG, "exchangeAuthorizationCode failed", e)
+            Result.failure(Exception("Zoho OAuth exchange failed: ${e.localizedMessage ?: "unexpected error"}"))
+        }
+    }
+
+    suspend fun ensureFreshCredentials(
+        creds: ZohoCredentials,
+        onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
+    ): Result<ZohoCredentials> = withContext(Dispatchers.IO) {
+        if (creds.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
+            return@withContext if (creds.accountEmail.isNotBlank() && creds.appPassword.isNotBlank()) {
+                Result.success(creds)
+            } else {
+                Result.failure(Exception("Enter your Zoho email and App Password in Settings."))
+            }
+        }
+
+        if (creds.accessToken.isNotBlank() && System.currentTimeMillis() < creds.tokenExpiresAtEpochMs && creds.zohoAccountId.isNotBlank()) {
+            return@withContext Result.success(creds)
+        }
+
+        if (creds.refreshToken.isBlank()) {
+            return@withContext if (creds.accessToken.isNotBlank() && creds.zohoAccountId.isNotBlank()) {
+                Result.success(creds)
+            } else {
+                Result.failure(Exception("Zoho Mail OAuth is not connected yet. Connect in Settings."))
+            }
+        }
+
+        val cleanClientId = cleanCredential(creds.clientId)
+        val cleanClientSecret = cleanCredential(creds.clientSecret)
+        if (cleanClientId.isBlank() || cleanClientSecret.isBlank()) {
+            return@withContext Result.failure(
+                Exception("Zoho Client ID or Client Secret is missing. Re-save your OAuth keys in Settings.")
+            )
+        }
+
+        try {
+            val region = creds.regionEnum
+            val form = FormBody.Builder()
+                .add("refresh_token", cleanCredential(creds.refreshToken))
+                .add("grant_type", "refresh_token")
+                .add("client_id", cleanClientId)
+                .add("client_secret", cleanClientSecret)
+                .build()
+            val req = Request.Builder()
+                .url("${region.accountsBaseUrl}/oauth/v2/token")
+                .post(form)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val json = safeJson(body)
+                val errKey = extractZohoErrorKey(json)
+                val errDetail = extractZohoErrorDetail(json)
+                if (!resp.isSuccessful || json == null || errKey.isNotBlank()) {
+                    return@withContext Result.failure(
+                        Exception(
+                            friendlyZohoError(
+                                code = resp.code,
+                                errorKey = errKey,
+                                detail = errDetail,
+                                redirectUri = creds.redirectUri,
+                                fallback = "Zoho session expired. Reconnect Zoho OAuth in Settings.",
+                            )
+                        )
+                    )
+                }
+                val newAccess = json.optString("access_token").trim()
+                if (newAccess.isBlank()) {
+                    return@withContext Result.failure(
+                        Exception("Zoho refresh returned an empty access token. Reconnect Zoho OAuth in Settings.")
+                    )
+                }
+                val expiresIn = json.optLong("expires_in", 3600L).coerceAtLeast(300L)
+                var accountId = creds.zohoAccountId
+                var accountEmail = creds.accountEmail
+                if (accountId.isBlank() || accountEmail.isBlank()) {
+                    fetchZohoAccountInfo(region, newAccess).onSuccess { info ->
+                        if (accountId.isBlank()) accountId = info.first
+                        if (info.second.isNotBlank()) accountEmail = info.second
+                    }
+                }
+                if (accountId.isBlank()) {
+                    return@withContext Result.failure(
+                        Exception("Zoho token refreshed, but mailbox account ID could not be loaded. Check Zoho Mail region (.${region.code}) and scopes.")
+                    )
+                }
+                val updated = creds.copy(
+                    accessToken = newAccess,
+                    tokenExpiresAtEpochMs = System.currentTimeMillis() + (expiresIn - 120) * 1000L,
+                    zohoAccountId = accountId,
+                    accountEmail = accountEmail,
+                    connected = true,
+                )
+                onCredentialsUpdated(updated)
+                Result.success(updated)
+            }
+        } catch (e: SocketTimeoutException) {
+            Result.failure(Exception("Zoho token refresh timed out. Please retry."))
+        } catch (e: Exception) {
+            Result.failure(Exception("Could not refresh Zoho token: ${e.localizedMessage ?: "check your connection"}"))
+        }
+    }
+
+    suspend fun fetchMessages(
+        creds: ZohoCredentials,
+        sentFolder: Boolean,
+        onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
+    ): Result<List<MailMessage>> = withContext(Dispatchers.IO) {
+        val fresh = ensureFreshCredentials(creds, onCredentialsUpdated).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        if (fresh.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
+            return@withContext fetchMessagesViaImap(fresh, sentFolder)
+        }
+
+        try {
+            val region = fresh.regionEnum
+            val folderId = resolveZohoFolderId(region, fresh.accessToken, fresh.zohoAccountId, sentFolder)
+            val url = buildString {
+                append("${region.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/messages/view?limit=30&start=1")
+                if (folderId.isNotBlank()) append("&folderId=$folderId")
+            }
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Zoho-oauthtoken ${fresh.accessToken}")
+                .get()
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val json = safeJson(body)
+                if (!resp.isSuccessful || json == null) {
+                    return@withContext Result.failure(
+                        Exception(
+                            friendlyZohoError(
+                                code = resp.code,
+                                errorKey = extractZohoErrorKey(json),
+                                detail = extractZohoErrorDetail(json),
+                                redirectUri = fresh.redirectUri,
+                                fallback = "Failed to load Zoho messages.",
+                            )
+                        )
+                    )
+                }
+                val dataArr = json.optJSONArray("data") ?: return@withContext Result.success(emptyList())
+                val messages = (0 until dataArr.length()).mapNotNull { idx ->
+                    val m = dataArr.optJSONObject(idx) ?: return@mapNotNull null
+                    MailMessage(
+                        messageId = m.optString("messageId"),
+                        folderId = m.optString("folderId", folderId),
+                        folderType = if (sentFolder) "SENT" else "INBOX",
+                        fromAddress = m.optString("fromAddress").ifBlank { m.optString("sender") },
+                        toAddress = m.optString("toAddress"),
+                        ccAddress = m.optString("ccAddress"),
+                        subject = m.optString("subject").ifBlank { "(No Subject)" },
+                        snippet = stripHtml(m.optString("summary")),
+                        receivedTimeMs = m.optString("receivedTime").toLongOrNull() ?: m.optLong("receivedTime", 0L),
+                        unread = m.optString("status") == "0",
+                        hasAttachment = m.optString("hasAttachment") == "1",
+                    )
+                }
+                Result.success(messages)
+            }
+        } catch (e: SocketTimeoutException) {
+            Result.failure(Exception("Zoho Mail timed out while fetching messages."))
+        } catch (e: UnknownHostException) {
+            Result.failure(Exception("Cannot reach Zoho Mail servers. Check your internet connection."))
+        } catch (e: Exception) {
+            Log.e(TAG, "fetchMessages failed", e)
+            Result.failure(Exception("Unable to fetch Zoho messages. Please try again."))
+        }
+    }
+
+    suspend fun fetchMessageBody(
+        creds: ZohoCredentials,
+        message: MailMessage,
+        onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (message.bodyText.isNotBlank()) return@withContext Result.success(message.bodyText)
+        val fresh = ensureFreshCredentials(creds, onCredentialsUpdated).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        if (fresh.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
+            return@withContext Result.success(message.snippet.ifBlank { "Open in Zoho Mail to view full HTML message." })
+        }
+
+        try {
+            val url = "${fresh.regionEnum.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/folders/${message.folderId}/messages/${message.messageId}/content"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Zoho-oauthtoken ${fresh.accessToken}")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                val json = safeJson(body)
+                if (!resp.isSuccessful || json == null) {
+                    return@withContext Result.failure(Exception("Could not load full email body."))
+                }
+                val content = json.optJSONObject("data")?.optString("content").orEmpty()
+                Result.success(stripHtml(content).ifBlank { message.snippet })
+            }
+        } catch (_: Exception) {
+            Result.failure(Exception("Timed out reading email body. Please retry."))
+        }
+    }
+
+    suspend fun sendEmail(
+        creds: ZohoCredentials,
+        toEmail: String,
+        subject: String,
+        bodyText: String,
+        ccEmail: String = "",
+        bccEmail: String = "",
+        attachmentFileName: String? = null,
+        attachmentPdfBytes: ByteArray? = null,
+        onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (toEmail.isBlank() || '@' !in toEmail) {
+            return@withContext Result.failure(IllegalArgumentException("Enter a valid recipient email address."))
+        }
+        val fresh = ensureFreshCredentials(creds, onCredentialsUpdated).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        if (fresh.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
+            return@withContext sendEmailViaSmtp(
+                creds = fresh,
+                toEmail = toEmail,
+                ccEmail = ccEmail,
+                bccEmail = bccEmail,
+                subject = subject,
+                bodyText = bodyText,
+                attachmentFileName = attachmentFileName,
+                attachmentPdfBytes = attachmentPdfBytes,
+            )
+        }
+
+        try {
+            val region = fresh.regionEnum
+            var activeCreds = fresh
+            if (activeCreds.accountEmail.isBlank()) {
+                val info = fetchZohoAccountInfo(region, activeCreds.accessToken).getOrElse {
+                    return@withContext Result.failure(
+                        Exception("Could not resolve your Zoho sender email address. Tap Test Mail in Settings first.")
+                    )
+                }
+                activeCreds = activeCreds.copy(
+                    zohoAccountId = info.first.ifBlank { activeCreds.zohoAccountId },
+                    accountEmail = info.second,
+                )
+                onCredentialsUpdated(activeCreds)
+            }
+            if (activeCreds.accountEmail.isBlank()) {
+                return@withContext Result.failure(
+                    Exception("Zoho Mail sender address is empty. Reconnect Zoho Mail in Settings.")
+                )
+            }
+
+            var attachmentObj: JSONObject? = null
+            if (attachmentPdfBytes != null && attachmentPdfBytes.isNotEmpty() && !attachmentFileName.isNullOrBlank()) {
+                attachmentObj = uploadZohoAttachment(region, activeCreds.accessToken, activeCreds.zohoAccountId, attachmentFileName, attachmentPdfBytes)
+            }
+
+            val payload = JSONObject().apply {
+                put("fromAddress", activeCreds.accountEmail)
+                put("toAddress", toEmail.trim())
+                if (ccEmail.isNotBlank()) put("ccAddress", ccEmail.trim())
+                if (bccEmail.isNotBlank()) put("bccAddress", bccEmail.trim())
+                put("subject", subject.ifBlank { "Application" })
+                put("content", bodyText.replace("\n", "<br/>"))
+                put("mailFormat", "html")
+                if (attachmentObj != null) {
+                    put("attachments", org.json.JSONArray().put(attachmentObj))
+                }
+            }
+
+            val req = Request.Builder()
+                .url("${region.mailApiBaseUrl}/accounts/${activeCreds.zohoAccountId}/messages")
+                .header("Authorization", "Zoho-oauthtoken ${activeCreds.accessToken}")
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+
+            client.newCall(req).execute().use { resp ->
+                val respBody = resp.body?.string().orEmpty()
+                val json = safeJson(respBody)
+                if (!resp.isSuccessful || json == null) {
+                    return@withContext Result.failure(
+                        Exception(
+                            friendlyZohoError(
+                                code = resp.code,
+                                errorKey = extractZohoErrorKey(json),
+                                detail = extractZohoErrorDetail(json),
+                                redirectUri = activeCreds.redirectUri,
+                                fallback = "Failed to send email via Zoho Mail.",
+                            )
+                        )
+                    )
+                }
+                val msgId = json.optJSONObject("data")?.optString("messageId").orEmpty()
+                    .ifBlank { "zoho_${System.currentTimeMillis()}" }
+                Result.success(msgId)
+            }
+        } catch (e: SocketTimeoutException) {
+            Result.failure(Exception("Sending email timed out. Check your Sent folder before retrying."))
+        } catch (e: Exception) {
+            Log.e(TAG, "sendEmail failed", e)
+            Result.failure(Exception("Could not send email via Zoho Mail. Verify credentials and retry."))
+        }
+    }
+
+    suspend fun markMessageReadStatus(
+        creds: ZohoCredentials,
+        message: MailMessage,
+        markAsRead: Boolean,
+        onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val fresh = ensureFreshCredentials(creds, onCredentialsUpdated).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        if (fresh.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
+            return@withContext Result.success(Unit)
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("mode", if (markAsRead) "markAsRead" else "markAsUnread")
+                put("messageId", org.json.JSONArray().put(message.messageId))
+            }
+            val req = Request.Builder()
+                .url("${fresh.regionEnum.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/updatemessage")
+                .header("Authorization", "Zoho-oauthtoken ${fresh.accessToken}")
+                .put(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) Result.success(Unit)
+                else Result.failure(Exception("Could not update read status (HTTP ${resp.code})."))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception("Could not update read status."))
+        }
+    }
+
+    suspend fun deleteMessage(
+        creds: ZohoCredentials,
+        message: MailMessage,
+        onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val fresh = ensureFreshCredentials(creds, onCredentialsUpdated).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        if (fresh.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
+            return@withContext Result.success(Unit)
+        }
+        try {
+            val req = Request.Builder()
+                .url("${fresh.regionEnum.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/folders/${message.folderId}/messages/${message.messageId}")
+                .header("Authorization", "Zoho-oauthtoken ${fresh.accessToken}")
+                .delete()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) Result.success(Unit)
+                else Result.failure(Exception("Could not delete message (HTTP ${resp.code})."))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception("Failed to delete message."))
+        }
+    }
+
+    suspend fun testConnection(
+        creds: ZohoCredentials,
+        onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (creds.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
+            return@withContext testImapConnection(creds)
+        }
+        val fresh = ensureFreshCredentials(creds, onCredentialsUpdated).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        try {
+            val (accId, email) = fetchZohoAccountInfo(fresh.regionEnum, fresh.accessToken).getOrElse {
+                return@withContext Result.failure(it)
+            }
+            onCredentialsUpdated(
+                fresh.copy(
+                    zohoAccountId = accId,
+                    accountEmail = email.ifBlank { fresh.accountEmail },
+                    connected = true,
+                )
+            )
+            Result.success("Connected to Zoho Mail ($email · .${fresh.regionEnum.code})")
+        } catch (e: Exception) {
+            Result.failure(Exception("Zoho connection test failed: ${e.localizedMessage ?: "check credentials"}"))
+        }
+    }
+
+    /**
+     * Matches live Inbox messages against Sent leads to detect recruiter replies & bounce notifications.
+     */
+    fun detectRepliesAndBounces(
+        inboxMessages: List<MailMessage>,
+        leads: List<JobLead>,
+    ): List<ReplySyncMatch> {
+        val sentLeads = leads.filter { it.statusEnum == LeadStatus.SENT && it.contactEmail.isNotBlank() }
+        if (sentLeads.isEmpty() || inboxMessages.isEmpty()) return emptyList()
+
+        val matches = mutableListOf<ReplySyncMatch>()
+        for (lead in sentLeads) {
+            val targetEmail = lead.contactEmail.lowercase()
+            val targetDomain = targetEmail.substringAfter('@', "")
+            val companyLower = lead.companyName.lowercase()
+
+            val bounce = inboxMessages.firstOrNull { msg ->
+                val fromLower = msg.fromAddress.lowercase()
+                val text = "${msg.subject} ${msg.snippet}".lowercase()
+                val isBounceSender = "mailer-daemon" in fromLower || "postmaster" in fromLower ||
+                    "delivery status" in text || "undelivered" in text || "address not found" in text
+                isBounceSender && (targetEmail in text || (companyLower.length > 3 && companyLower in text))
+            }
+            if (bounce != null) {
+                matches.add(ReplySyncMatch(lead.id, LeadStatus.BOUNCED, "Bounce detected: ${bounce.subject}"))
+                continue
+            }
+
+            val reply = inboxMessages.firstOrNull { msg ->
+                val fromLower = msg.fromAddress.lowercase()
+                val isNotBounce = "mailer-daemon" !in fromLower && "postmaster" !in fromLower
+                val domainMatches = targetDomain.isNotBlank() &&
+                    targetDomain !in setOf("gmail.com", "yahoo.com", "outlook.com") &&
+                    targetDomain in fromLower
+                isNotBounce && (targetEmail in fromLower || domainMatches)
+            }
+            if (reply != null) {
+                matches.add(ReplySyncMatch(lead.id, LeadStatus.REPLIED, "Reply from ${reply.fromAddress}"))
+            }
+        }
+        return matches
+    }
+
+    // --- PRIVATE ZOHO REST HELPERS ---
+
+    private fun fetchZohoAccountInfo(region: ZohoRegion, accessToken: String): Result<Pair<String, String>> {
+        val req = Request.Builder()
+            .url("${region.mailApiBaseUrl}/accounts")
+            .header("Authorization", "Zoho-oauthtoken $accessToken")
+            .get()
+            .build()
+        return client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            val json = safeJson(raw)
+            if (!resp.isSuccessful || json == null) {
+                return@use Result.failure(
+                    Exception(
+                        friendlyZohoError(
+                            code = resp.code,
+                            errorKey = extractZohoErrorKey(json),
+                            detail = extractZohoErrorDetail(json),
+                            redirectUri = "",
+                            fallback = "Zoho OAuth succeeded, but loading Zoho Mail account failed on .${region.code}. Confirm Zoho Mail is active on this region and ZohoMail.accounts.READ scope was approved.",
+                        )
+                    )
+                )
+            }
+            val first = json.optJSONArray("data")?.optJSONObject(0)
+                ?: return@use Result.failure(
+                    Exception("No Zoho Mail mailbox found on .${region.code}. Sign in to mail.zoho.${region.code} once to activate your mailbox.")
+                )
+            val accountId = first.optString("accountId").trim()
+            val email = first.optString("primaryEmailAddress").trim()
+                .ifBlank { first.optString("mailboxAddress").trim() }
+            if (accountId.isBlank()) {
+                Result.failure(Exception("Zoho returned a mailbox without an accountId on .${region.code}."))
+            } else {
+                Result.success(accountId to email)
+            }
+        }
+    }
+
+    private fun resolveZohoFolderId(region: ZohoRegion, accessToken: String, accountId: String, sent: Boolean): String {
+        return try {
+            val req = Request.Builder()
+                .url("${region.mailApiBaseUrl}/accounts/$accountId/folders")
+                .header("Authorization", "Zoho-oauthtoken $accessToken")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val arr = safeJson(resp.body?.string().orEmpty())?.optJSONArray("data") ?: return ""
+                val targetName = if (sent) "sent" else "inbox"
+                for (i in 0 until arr.length()) {
+                    val f = arr.optJSONObject(i) ?: continue
+                    val name = f.optString("folderName").lowercase()
+                    val type = f.optString("folderType").lowercase()
+                    if (name == targetName || type == targetName) {
+                        return f.optString("folderId")
+                    }
+                }
+                ""
+            }
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun uploadZohoAttachment(
+        region: ZohoRegion,
+        accessToken: String,
+        accountId: String,
+        fileName: String,
+        bytes: ByteArray,
+    ): JSONObject? {
+        return try {
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart(
+                    "attach",
+                    fileName,
+                    bytes.toRequestBody("application/pdf".toMediaType())
+                )
+                .build()
+            val req = Request.Builder()
+                .url("${region.mailApiBaseUrl}/accounts/$accountId/messages/attachments?uploadType=multipart")
+                .header("Authorization", "Zoho-oauthtoken $accessToken")
+                .post(body)
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val json = safeJson(resp.body?.string().orEmpty()) ?: return null
+                json.optJSONArray("data")?.optJSONObject(0) ?: json.optJSONObject("data")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Attachment upload skipped: ${e.message}")
+            null
+        }
+    }
+
+    // --- PURE-KOTLIN TLS SMTP / IMAP FALLBACK ---
+
+    private fun sendEmailViaSmtp(
+        creds: ZohoCredentials,
+        toEmail: String,
+        ccEmail: String,
+        bccEmail: String,
+        subject: String,
+        bodyText: String,
+        attachmentFileName: String?,
+        attachmentPdfBytes: ByteArray?,
+    ): Result<String> {
+        val host = creds.smtpHost.ifBlank { creds.regionEnum.defaultSmtpHost }
+        val port = if (creds.smtpPort > 0) creds.smtpPort else 465
+        return try {
+            val socket = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
+            socket.soTimeout = 20_000
+            socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.inputStream))
+                val writer = BufferedWriter(OutputStreamWriter(s.outputStream))
+
+                fun readResp(): String {
+                    val sb = StringBuilder()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        sb.appendLine(line)
+                        if (line.length >= 4 && line[3] == ' ') break
+                    }
+                    return sb.toString()
+                }
+
+                fun sendCmd(cmd: String): String {
+                    writer.write("$cmd\r\n")
+                    writer.flush()
+                    return readResp()
+                }
+
+                readResp() // 220 banner
+                sendCmd("EHLO relaydesk.local")
+                sendCmd("AUTH LOGIN")
+                sendCmd(Base64.encodeToString(creds.accountEmail.toByteArray(), Base64.NO_WRAP))
+                val authResp = sendCmd(Base64.encodeToString(creds.appPassword.toByteArray(), Base64.NO_WRAP))
+                if (!authResp.startsWith("235")) {
+                    return Result.failure(Exception("Zoho SMTP login failed. Use a Zoho App-Specific Password if 2FA is enabled."))
+                }
+                sendCmd("MAIL FROM:<${creds.accountEmail}>")
+                val allRcpts = listOf(toEmail, ccEmail, bccEmail)
+                    .flatMap { it.split(",", ";") }
+                    .map { it.trim() }
+                    .filter { '@' in it }
+                if (allRcpts.isEmpty()) {
+                    return Result.failure(Exception("Enter at least one valid recipient email."))
+                }
+                for (rcpt in allRcpts) {
+                    val rcptResp = sendCmd("RCPT TO:<$rcpt>")
+                    if (!rcptResp.startsWith("250")) {
+                        return Result.failure(Exception("Recipient $rcpt rejected by Zoho SMTP."))
+                    }
+                }
+                sendCmd("DATA")
+
+                val boundary = "RelayDesk_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                val mime = buildString {
+                    append("From: <${creds.accountEmail}>\r\n")
+                    append("To: <${toEmail.trim()}>\r\n")
+                    if (ccEmail.isNotBlank()) append("Cc: ${ccEmail.trim()}\r\n")
+                    append("Subject: ${subject.replace("\r", " ").replace("\n", " ")}\r\n")
+                    append("MIME-Version: 1.0\r\n")
+                    if (attachmentPdfBytes != null && attachmentPdfBytes.isNotEmpty() && !attachmentFileName.isNullOrBlank()) {
+                        append("Content-Type: multipart/mixed; boundary=\"$boundary\"\r\n\r\n")
+                        append("--$boundary\r\n")
+                        append("Content-Type: text/plain; charset=\"UTF-8\"\r\n\r\n")
+                        append(bodyText.replace("\n", "\r\n")).append("\r\n\r\n")
+                        append("--$boundary\r\n")
+                        append("Content-Type: application/pdf; name=\"$attachmentFileName\"\r\n")
+                        append("Content-Transfer-Encoding: base64\r\n")
+                        append("Content-Disposition: attachment; filename=\"$attachmentFileName\"\r\n\r\n")
+                        val b64 = Base64.encodeToString(attachmentPdfBytes, Base64.CRLF)
+                        append(b64).append("\r\n")
+                        append("--$boundary--\r\n")
+                    } else {
+                        append("Content-Type: text/plain; charset=\"UTF-8\"\r\n\r\n")
+                        append(bodyText.replace("\n", "\r\n")).append("\r\n")
+                    }
+                    append(".")
+                }
+                val dataResp = sendCmd(mime)
+                sendCmd("QUIT")
+                if (!dataResp.startsWith("250")) {
+                    Result.failure(Exception("Zoho SMTP did not accept message payload."))
+                } else {
+                    Result.success("smtp_${System.currentTimeMillis()}")
+                }
+            }
+        } catch (e: SocketTimeoutException) {
+            Result.failure(Exception("Zoho SMTP connection timed out ($host:$port)."))
+        } catch (e: Exception) {
+            Log.e(TAG, "SMTP send failed", e)
+            Result.failure(Exception("Zoho SMTP error: ${e.localizedMessage ?: "check host, email, and app password"}"))
+        }
+    }
+
+    private fun testImapConnection(creds: ZohoCredentials): Result<String> {
+        val host = creds.imapHost.ifBlank { creds.regionEnum.defaultImapHost }
+        val port = if (creds.imapPort > 0) creds.imapPort else 993
+        return try {
+            val socket = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
+            socket.soTimeout = 15_000
+            socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.inputStream))
+                val writer = BufferedWriter(OutputStreamWriter(s.outputStream))
+                reader.readLine() // greeting
+                writer.write("A1 LOGIN \"${escapeImap(creds.accountEmail)}\" \"${escapeImap(creds.appPassword)}\"\r\n")
+                writer.flush()
+                var ok = false
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.startsWith("A1 ")) {
+                        ok = line.contains("OK", ignoreCase = true)
+                        break
+                    }
+                }
+                writer.write("A2 LOGOUT\r\n")
+                writer.flush()
+                if (ok) Result.success("Connected to Zoho IMAP ($host)")
+                else Result.failure(Exception("IMAP login rejected. Enable IMAP in Zoho Mail settings and use an App Password."))
+            }
+        } catch (e: Exception) {
+            Result.failure(Exception("Could not connect to Zoho IMAP ($host:$port)."))
+        }
+    }
+
+    private fun fetchMessagesViaImap(creds: ZohoCredentials, sentFolder: Boolean): Result<List<MailMessage>> {
+        val host = creds.imapHost.ifBlank { creds.regionEnum.defaultImapHost }
+        val port = if (creds.imapPort > 0) creds.imapPort else 993
+        return try {
+            val socket = SSLSocketFactory.getDefault().createSocket(host, port) as SSLSocket
+            socket.soTimeout = 20_000
+            socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.inputStream))
+                val writer = BufferedWriter(OutputStreamWriter(s.outputStream))
+
+                fun runTag(tag: String, cmd: String): List<String> {
+                    writer.write("$tag $cmd\r\n")
+                    writer.flush()
+                    val lines = mutableListOf<String>()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        lines.add(line)
+                        if (line.startsWith("$tag ")) break
+                    }
+                    return lines
+                }
+
+                reader.readLine() // banner
+                val loginRes = runTag("A1", "LOGIN \"${escapeImap(creds.accountEmail)}\" \"${escapeImap(creds.appPassword)}\"")
+                if (loginRes.lastOrNull()?.contains("OK", ignoreCase = true) != true) {
+                    return Result.failure(Exception("Zoho IMAP login failed. Check email and App Password."))
+                }
+
+                val folder = if (sentFolder) "Sent" else "INBOX"
+                val selectRes = runTag("A2", "EXAMINE \"$folder\"")
+                val existsLine = selectRes.firstOrNull { it.contains("EXISTS", ignoreCase = true) }
+                val totalCount = existsLine?.let { Regex("""\*\s+(\d+)\s+EXISTS""", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 0
+                if (totalCount == 0) {
+                    runTag("A9", "LOGOUT")
+                    return Result.success(emptyList())
+                }
+
+                val startSeq = (totalCount - 19).coerceAtLeast(1)
+                val fetchLines = runTag("A3", "FETCH $startSeq:$totalCount (BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)])")
+                runTag("A9", "LOGOUT")
+
+                val messages = mutableListOf<MailMessage>()
+                var currentId = ""
+                var from = ""
+                var to = ""
+                var subject = ""
+
+                fun flushMsg() {
+                    if (currentId.isNotBlank()) {
+                        messages.add(
+                            MailMessage(
+                                messageId = "${folder}_$currentId",
+                                folderId = folder,
+                                folderType = if (sentFolder) "SENT" else "INBOX",
+                                fromAddress = from.ifBlank { creds.accountEmail },
+                                toAddress = to,
+                                subject = subject.ifBlank { "(No Subject)" },
+                                snippet = "Synced via Zoho IMAP ($folder)",
+                                receivedTimeMs = System.currentTimeMillis(),
+                            )
+                        )
+                    }
+                }
+
+                for (line in fetchLines) {
+                    if (line.startsWith("* ") && line.contains("FETCH", ignoreCase = true)) {
+                        flushMsg()
+                        currentId = line.substringAfter("* ").substringBefore(" ").trim()
+                        from = ""
+                        to = ""
+                        subject = ""
+                    } else if (line.startsWith("From:", ignoreCase = true)) {
+                        from = line.substringAfter(':').trim()
+                    } else if (line.startsWith("To:", ignoreCase = true)) {
+                        to = line.substringAfter(':').trim()
+                    } else if (line.startsWith("Subject:", ignoreCase = true)) {
+                        subject = line.substringAfter(':').trim()
+                    }
+                }
+                flushMsg()
+                Result.success(messages.reversed())
+            }
+        } catch (e: SocketTimeoutException) {
+            Result.failure(Exception("Zoho IMAP timed out while syncing mailbox."))
+        } catch (e: Exception) {
+            Result.failure(Exception("Unable to sync Zoho IMAP mailbox. Check credentials and IMAP setting."))
+        }
+    }
+
+    private fun escapeImap(value: String): String = value.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    private fun safeJson(raw: String): JSONObject? {
+        val t = raw.trim()
+        if (!t.startsWith("{")) return null
+        return try { JSONObject(t) } catch (_: Exception) { null }
+    }
+
+    private fun stripHtml(raw: String): String =
+        raw.replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("""<[^>]+>"""), " ")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace(Regex("""[ \t]+"""), " ")
+            .trim()
+
+    private fun extractZohoErrorKey(json: JSONObject?): String {
+        if (json == null) return ""
+        val direct = json.optString("error").trim()
+        if (direct.isNotBlank()) return direct
+        val dataObj = json.optJSONObject("data")
+        val dataCode = dataObj?.optString("errorCode")?.trim().orEmpty()
+        if (dataCode.isNotBlank()) return dataCode
+        return ""
+    }
+
+    private fun extractZohoErrorDetail(json: JSONObject?): String {
+        if (json == null) return ""
+        val desc = json.optString("error_description").trim()
+        if (desc.isNotBlank()) return desc
+        val dataObj = json.optJSONObject("data")
+        val moreInfo = dataObj?.optString("moreInfo")?.trim().orEmpty()
+        if (moreInfo.isNotBlank()) return moreInfo
+        val statusDesc = json.optJSONObject("status")?.optString("description")?.trim().orEmpty()
+        return statusDesc
+    }
+
+    private fun friendlyZohoError(
+        code: Int,
+        errorKey: String,
+        detail: String,
+        redirectUri: String,
+        fallback: String,
+    ): String {
+        val suffix = if (detail.isNotBlank()) " ($detail)" else ""
+        return when {
+            errorKey.equals("invalid_client", ignoreCase = true) ->
+                "Invalid Zoho Client ID, Client Secret, or Data Center region (.in vs .com). Tip: paste the full redirected URL so RelayDesk auto-detects your Zoho region.$suffix"
+            errorKey.equals("invalid_code", ignoreCase = true) ->
+                "Zoho grant code is invalid, already used, expired (codes last 60s), or issued on a different Zoho region. Tap Connect Zoho again and paste the full redirected URL.$suffix"
+            errorKey.equals("invalid_redirect_uri", ignoreCase = true) ->
+                "Redirect URI mismatch. Zoho API Console's Authorized Redirect URI must match \"$redirectUri\" character-for-character (including https:// and no extra slash).$suffix"
+            errorKey.equals("invalid_client_secret", ignoreCase = true) ->
+                "Invalid Zoho Client Secret. Re-copy the Client Secret from Zoho API Console.$suffix"
+            errorKey.equals("access_denied", ignoreCase = true) ->
+                "Zoho access was denied on the consent screen. Tap Connect Zoho and click Accept.$suffix"
+            errorKey.equals("INVALID_OAUTHTOKEN", ignoreCase = true) || code == 401 ->
+                "Zoho OAuth token expired or invalid. Reconnect Zoho Mail in Settings.$suffix"
+            errorKey.equals("INVALID_OAUTHSCOPE", ignoreCase = true) || code == 403 ->
+                "Missing Zoho Mail permissions. Reconnect and approve ZohoMail.messages.ALL, ZohoMail.accounts.READ, and ZohoMail.folders.READ.$suffix"
+            errorKey.isNotBlank() ->
+                "$fallback [$errorKey]$suffix"
+            detail.isNotBlank() ->
+                "$fallback $detail (HTTP $code)"
+            else -> "$fallback (HTTP $code)"
+        }
+    }
+
+    companion object {
+        private const val TAG = "ZohoMailService"
+        const val DEFAULT_SERVER_REDIRECT_URI = "https://localhost/zoho-callback"
+        const val MOBILE_DEEP_LINK_REDIRECT_URI = "relaydesk://zoho-callback"
+        const val OAUTH_SCOPES = "ZohoMail.messages.ALL,ZohoMail.accounts.READ,ZohoMail.folders.READ"
+
+        private val OFFICIAL_ACCOUNTS_HOSTS: Map<String, ZohoRegion> = mapOf(
+            "accounts.zoho.in" to ZohoRegion.IN,
+            "accounts.zoho.com" to ZohoRegion.COM,
+            "accounts.zoho.eu" to ZohoRegion.EU,
+            "accounts.zoho.com.au" to ZohoRegion.COM_AU,
+            "accounts.zoho.jp" to ZohoRegion.JP,
+            "accounts.zoho.ca" to ZohoRegion.CA,
+            "accounts.zoho.sa" to ZohoRegion.SA,
+        )
+
+        private val LOCATION_TO_REGION: Map<String, ZohoRegion> = mapOf(
+            "in" to ZohoRegion.IN,
+            "us" to ZohoRegion.COM,
+            "com" to ZohoRegion.COM,
+            "eu" to ZohoRegion.EU,
+            "au" to ZohoRegion.COM_AU,
+            "com.au" to ZohoRegion.COM_AU,
+            "jp" to ZohoRegion.JP,
+            "ca" to ZohoRegion.CA,
+            "sa" to ZohoRegion.SA,
+        )
+
+        fun cleanCredential(raw: String): String =
+            raw.trim()
+                .trim('"', '\'', '`')
+                .replace("\r", "")
+                .replace("\n", "")
+                .trim()
+
+        fun resolveOfficialZohoRegionFromAccountsServer(rawAccountsServer: String?): ZohoRegion? {
+            if (rawAccountsServer.isNullOrBlank()) return null
+            return try {
+                val uri = URI(rawAccountsServer.trim())
+                if (!uri.scheme.equals("https", ignoreCase = true)) return null
+                if (!uri.userInfo.isNullOrBlank()) return null
+                if (uri.port != -1 && uri.port != 443) return null
+                val host = uri.host?.lowercase() ?: return null
+                OFFICIAL_ACCOUNTS_HOSTS[host]
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun resolveZohoRegionFromLocation(location: String?): ZohoRegion? {
+            if (location.isNullOrBlank()) return null
+            return LOCATION_TO_REGION[location.trim().lowercase()]
+        }
+
+        /**
+         * Parses either a raw Zoho grant code ("1000.xxxx...") OR a full redirected callback URL
+         * (e.g. "https://localhost/zoho-callback?code=1000.xxx&location=in&accounts-server=https%3A%2F%2Faccounts.zoho.in").
+         * Strictly maps accounts-server only against official Zoho accounts domains.
+         */
+        fun parseOAuthCallbackInput(rawInput: String): ParsedZohoCallback {
+            val cleaned = cleanCredential(rawInput)
+            if (cleaned.isBlank()) return ParsedZohoCallback()
+
+            val looksLikeUrl = cleaned.startsWith("http://", ignoreCase = true) ||
+                cleaned.startsWith("https://", ignoreCase = true) ||
+                cleaned.startsWith("relaydesk://", ignoreCase = true) ||
+                cleaned.contains("?code=", ignoreCase = true) ||
+                cleaned.contains("&code=", ignoreCase = true) ||
+                cleaned.contains("?error=", ignoreCase = true) ||
+                cleaned.startsWith("code=", ignoreCase = true)
+
+            if (!looksLikeUrl) {
+                return ParsedZohoCallback(code = cleaned)
+            }
+
+            val queryString: String
+            val callbackBase: String?
+            val qIdx = cleaned.indexOf('?')
+            if (qIdx >= 0) {
+                val beforeQuery = cleaned.substring(0, qIdx).trim()
+                val afterQuery = cleaned.substring(qIdx + 1).substringBefore('#')
+                queryString = afterQuery
+                callbackBase = if (
+                    beforeQuery.startsWith("http://", ignoreCase = true) ||
+                    beforeQuery.startsWith("https://", ignoreCase = true) ||
+                    beforeQuery.startsWith("relaydesk://", ignoreCase = true)
+                ) {
+                    beforeQuery
+                } else {
+                    null
+                }
+            } else {
+                queryString = cleaned.substringBefore('#')
+                callbackBase = null
+            }
+
+            val params = mutableMapOf<String, String>()
+            queryString.split('&').forEach { pair ->
+                val eq = pair.indexOf('=')
+                if (eq > 0) {
+                    val key = urlDecodeSafe(pair.substring(0, eq)).lowercase()
+                    val value = urlDecodeSafe(pair.substring(eq + 1))
+                    if (key.isNotBlank()) params[key] = value
+                }
+            }
+
+            val regionFromServer = resolveOfficialZohoRegionFromAccountsServer(params["accounts-server"])
+            val regionFromLoc = resolveZohoRegionFromLocation(params["location"])
+            val code = params["code"].orEmpty().trim()
+            val error = params["error"].orEmpty().trim()
+            val errorDesc = params["error_description"].orEmpty().trim()
+
+            return ParsedZohoCallback(
+                code = code,
+                detectedRegion = regionFromServer ?: regionFromLoc,
+                callbackRedirectUri = callbackBase,
+                oauthError = error,
+                oauthErrorDescription = errorDesc,
+            )
+        }
+
+        private fun urlDecodeSafe(raw: String): String = try {
+            URLDecoder.decode(raw, "UTF-8")
+        } catch (_: Exception) {
+            raw
+        }
+    }
+}

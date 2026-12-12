@@ -1,0 +1,6 @@
+{
+  "name": "RelayDesk",
+  "description": "Personal job-application scraper, AI outreach assistant, and Zoho Mail workspace with encrypted cross-device sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,495 @@
+package com.example.data
+
+import androidx.annotation.Keep
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.ServerTimestamp
+
+enum class JobSourcePlatform(val label: String, val badgeLabel: String) {
+    LINKEDIN_POSTS("LinkedIn Posts", "LI Posts"),
+    LINKEDIN_JOBS("LinkedIn Jobs", "LI Jobs"),
+    NAUKRI_JOBS("Naukri Jobs", "Naukri"),
+    DIRECT_LOOKUP("Direct Lookup", "Direct");
+
+    companion object {
+        fun fromRaw(raw: String?): JobSourcePlatform =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: LINKEDIN_POSTS
+    }
+}
+
+enum class EmailDiscoverySource(val label: String) {
+    TEXT("via Text"),
+    CACHE("via Cache"),
+    GOOGLE("via Google"),
+    NONE("No Email");
+
+    companion object {
+        fun fromRaw(raw: String?): EmailDiscoverySource =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NONE
+    }
+}
+
+enum class LeadStatus(val label: String) {
+    READY("Ready"),
+    CAREER_PAGE("Career Page"),
+    FILTERED("Filtered"),
+    NO_EMAIL("No Email"),
+    DUPLICATE("Duplicate"),
+    SENT("Sent"),
+    SKIPPED("Skipped"),
+    REPLIED("Replied"),
+    BOUNCED("Bounced"),
+    APPLIED_MANUAL("Applied");
+
+    companion object {
+        fun fromRaw(raw: String?): LeadStatus =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NO_EMAIL
+    }
+}
+
+enum class SortOption(val label: String) {
+    TOP_MATCH("Top Match"),
+    DATE("Date");
+
+    companion object {
+        fun fromRaw(raw: String?): SortOption =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: TOP_MATCH
+    }
+}
+
+enum class ZohoRegion(val code: String, val label: String) {
+    IN("in", ".in (India)"),
+    COM("com", ".com (US/Global)"),
+    EU("eu", ".eu (Europe)"),
+    COM_AU("com.au", ".com.au (Australia)"),
+    JP("jp", ".jp (Japan)"),
+    CA("ca", ".ca (Canada)"),
+    SA("sa", ".sa (Saudi Arabia)");
+
+    val accountsBaseUrl: String get() = "https://accounts.zoho.$code"
+    val mailApiBaseUrl: String get() = "https://mail.zoho.$code/api"
+    val defaultSmtpHost: String get() = "smtp.zoho.$code"
+    val defaultImapHost: String get() = "imap.zoho.$code"
+
+    companion object {
+        fun fromCode(code: String?): ZohoRegion =
+            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: IN
+    }
+}
+
+enum class ZohoAuthMode(val label: String) {
+    OAUTH("Server OAuth2"),
+    SMTP_IMAP("SMTP / IMAP");
+
+    companion object {
+        fun fromRaw(raw: String?): ZohoAuthMode =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: OAUTH
+    }
+}
+
+// --- FIRESTORE MODELS (Strictly @Keep, @IgnoreExtraProperties, @DocumentId, all defaults, no `is` Booleans) ---
+
+@Keep
+@IgnoreExtraProperties
+data class WorkspacePreferences(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val ownerEmail: String = "amanmittal2134@gmail.com",
+    val darkTheme: Boolean = false,
+    val accentColor: String = "INDIGO",
+    val uiStyle: String = "MATERIAL_EXPRESSIVE",
+    val dynamicColor: Boolean = false,
+    val surfaceStyle: String = "DEFAULT",
+    val fontStyle: String = "PLUS_JAKARTA_SANS",
+    val fontScale: Double = 1.0,
+    val compactDensity: Boolean = false,
+    val dailyGoal: Int = 20,
+    val cooldownMinutes: Int = 5,
+    val defaultSortOrder: String = "TOP_MATCH",
+    val defaultScrapeLimit: Int = 20,
+    val defaultGoogleCap: Int = 10,
+    val defaultEmailsCap: Int = 15,
+    val autoDraftAi: Boolean = true,
+    val strictDuplicateGuard: Boolean = true,
+    val confirmBeforeSend: Boolean = true,
+    val includeSocialLinks: Boolean = true,
+    val strictRelevanceFilter: Boolean = true,
+    val linkedinPostsActorId: String = "apimaestro~linkedin-posts-search-scraper-no-cookies",
+    val linkedinJobsActorId: String = "curious_coder~linkedin-jobs-scraper",
+    val naukriJobsActorId: String = "easyapi~naukri-jobs-scraper",
+    val googleSearchActorId: String = "apify~google-search-scraper",
+    val zohoRegion: String = "in",
+    val zohoClientId: String = "",
+    val zohoAccountEmail: String = "",
+    val zohoAuthMode: String = "OAUTH",
+    val senderFullName: String = "",
+    val senderEmail: String = "",
+    val senderPhone: String = "",
+    val senderPortfolioUrl: String = "",
+    val senderLinkedinUrl: String = "",
+    val senderGithubUrl: String = "",
+    val senderSignature: String = "",
+    val defaultResumeId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class EncryptedVault(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val version: Int = 1,
+    val iterations: Int = 210_000,
+    val saltB64: String = "",
+    val ivB64: String = "",
+    val ciphertextB64: String = "",
+    val keyCount: Int = 0,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class JobLead(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val jobTitle: String = "",
+    val companyName: String = "",
+    val normalizedCompany: String = "",
+    val location: String = "",
+    val experience: String = "",
+    val jobUrl: String = "",
+    val contactName: String = "",
+    val contactEmail: String = "",
+    val careerUrl: String = "",
+    val detectedSkills: List<String> = emptyList(),
+    val jobDescription: String = "",
+    val sourcePlatform: String = JobSourcePlatform.LINKEDIN_POSTS.name,
+    val emailSource: String = EmailDiscoverySource.NONE.name,
+    val status: String = LeadStatus.NO_EMAIL.name,
+    val draftSubject: String = "",
+    val draftBody: String = "",
+    val sentMessageId: String = "",
+    val apifyRunId: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+    val platformEnum: JobSourcePlatform get() = JobSourcePlatform.fromRaw(sourcePlatform)
+    val emailSourceEnum: EmailDiscoverySource get() = EmailDiscoverySource.fromRaw(emailSource)
+    val statusEnum: LeadStatus get() = LeadStatus.fromRaw(status)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class CompanyContactCache(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val companyName: String = "",
+    val normalizedCompany: String = "",
+    val contactEmail: String = "",
+    val careerUrl: String = "",
+    val emailSource: String = EmailDiscoverySource.NONE.name,
+    val emailedCount: Long = 0L,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ResumeRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val fileName: String = "",
+    val sizeBytes: Long = 0L,
+    val candidateName: String = "",
+    val candidateSummary: String = "",
+    val extractedSkills: List<String> = emptyList(),
+    val extractedText: String = "",
+    val primaryResume: Boolean = false,
+    val pdfBase64: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class CampaignRun(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val sourcePlatform: String = JobSourcePlatform.LINKEDIN_POSTS.name,
+    val jobTitles: String = "",
+    val location: String = "",
+    val experienceLevel: String = "",
+    val sortBy: String = SortOption.TOP_MATCH.name,
+    val scrapeLimit: Int = 20,
+    val maxGoogleLookups: Int = 10,
+    val maxEmailsCap: Int = 15,
+    val autoSendEnabled: Boolean = false,
+    val jobsScraped: Int = 0,
+    val emailsFoundFree: Int = 0,
+    val googleLookupsUsed: Int = 0,
+    val careerPagesFound: Int = 0,
+    val status: String = "COMPLETED",
+    val summaryNote: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class AiTrainingProfile(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val masterInstructions: String = "",
+    val writingTone: String = "Crisp & Human",
+    val avoidPhrases: String = "",
+    val outreachPrompt: String = "",
+    val mailReplyPrompt: String = "",
+    val jobFilterPrompt: String = "",
+    val knowledgeBaseText: String = "",
+    val trainedRules: List<String> = emptyList(),
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+data class AiTrainerMessage(
+    val id: String,
+    val fromUser: Boolean,
+    val text: String,
+    val engineLabel: String = "",
+    val learnedRules: List<String> = emptyList(),
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+// --- LOCAL ENCRYPTED SECRET MODELS (Stored ONLY in Android Keystore + PBKDF2 Encrypted Vault) ---
+
+data class ApifyAccount(
+    val id: String,
+    val label: String,
+    val token: String,
+    val active: Boolean = false,
+    val outOfCredits: Boolean = false,
+    val verifiedUsername: String = "",
+    val planName: String = "",
+    val remainingCreditsText: String = "",
+)
+
+data class ZohoCredentials(
+    val region: String = "in",
+    val authMode: String = "OAUTH",
+    val clientId: String = "",
+    val clientSecret: String = "",
+    val redirectUri: String = "https://localhost/zoho-callback",
+    val accessToken: String = "",
+    val refreshToken: String = "",
+    val tokenExpiresAtEpochMs: Long = 0L,
+    val zohoAccountId: String = "",
+    val accountEmail: String = "",
+    val smtpHost: String = "",
+    val smtpPort: Int = 465,
+    val imapHost: String = "",
+    val imapPort: Int = 993,
+    val appPassword: String = "",
+    val connected: Boolean = false,
+) {
+    val regionEnum: ZohoRegion get() = ZohoRegion.fromCode(region)
+    val authModeEnum: ZohoAuthMode get() = ZohoAuthMode.fromRaw(authMode)
+    val isReadyToSend: Boolean
+        get() = when (authModeEnum) {
+            ZohoAuthMode.OAUTH -> connected && (accessToken.isNotBlank() || refreshToken.isNotBlank()) && zohoAccountId.isNotBlank()
+            ZohoAuthMode.SMTP_IMAP -> accountEmail.isNotBlank() && appPassword.isNotBlank()
+        }
+}
+
+data class ExtraApiKeys(
+    val serperApiKey: String = "",
+    val googleCseApiKey: String = "",
+    val googleCseCx: String = "",
+    val hunterApiKey: String = "",
+    val webhookUrl: String = "",
+    val webhookSecret: String = "",
+) {
+    val configuredCount: Int
+        get() = listOf(
+            serperApiKey.isNotBlank(),
+            googleCseApiKey.isNotBlank() && googleCseCx.isNotBlank(),
+            hunterApiKey.isNotBlank(),
+            webhookUrl.isNotBlank(),
+        ).count { it }
+}
+
+const val BUILT_IN_FIREBASE_AI_ID = "firebase_ai_logic"
+
+enum class AiProviderType(
+    val label: String,
+    val defaultModel: String,
+    val defaultBaseUrl: String,
+    val freeTierNote: String,
+) {
+    GEMINI_API(
+        label = "Google Gemini API",
+        defaultModel = "gemini-2.5-flash",
+        defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
+        freeTierNote = "Free tier available via Google AI Studio",
+    ),
+    GROQ(
+        label = "Groq (Ultra-Fast)",
+        defaultModel = "llama-3.3-70b-versatile",
+        defaultBaseUrl = "https://api.groq.com/openai/v1/chat/completions",
+        freeTierNote = "Free developer tier with fast Llama/Mixtral models",
+    ),
+    OPENROUTER(
+        label = "OpenRouter",
+        defaultModel = "google/gemini-2.0-flash-exp:free",
+        defaultBaseUrl = "https://openrouter.ai/api/v1/chat/completions",
+        freeTierNote = "Access 100+ models including :free community endpoints",
+    ),
+    OPENAI(
+        label = "OpenAI",
+        defaultModel = "gpt-4o-mini",
+        defaultBaseUrl = "https://api.openai.com/v1/chat/completions",
+        freeTierNote = "Pay-as-you-go GPT-4o / o3-mini models",
+    ),
+    ANTHROPIC(
+        label = "Anthropic Claude",
+        defaultModel = "claude-3-5-haiku-latest",
+        defaultBaseUrl = "https://api.anthropic.com/v1/messages",
+        freeTierNote = "Strong natural writing for cover letters & replies",
+    ),
+    DEEPSEEK(
+        label = "DeepSeek",
+        defaultModel = "deepseek-chat",
+        defaultBaseUrl = "https://api.deepseek.com/chat/completions",
+        freeTierNote = "Low-cost reasoning and writing models",
+    ),
+    CUSTOM_OPENAI(
+        label = "Custom Endpoint",
+        defaultModel = "llama3.2",
+        defaultBaseUrl = "https://api.together.xyz/v1/chat/completions",
+        freeTierNote = "Any OpenAI-compatible API (Mistral, Grok, Together, Ollama)",
+    );
+
+    companion object {
+        fun fromRaw(raw: String?): AiProviderType =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: GEMINI_API
+    }
+}
+
+enum class AiTaskType(
+    val label: String,
+    val description: String,
+) {
+    OUTREACH_WRITER("Cover Letters & Outreach", "Tailors job application emails in Leads"),
+    MAIL_ASSISTANT("Mail Smart Replies", "Generates replies & polishes drafts in Mail"),
+    PROMPT_PARSER("Campaign Prompt Parser", "Converts natural language into scraper settings"),
+    RESUME_ANALYZER("Resume Skill Extractor", "Extracts skills & summary from uploaded PDFs"),
+    PLAYGROUND_RESEARCH("Company & Role Research", "Multi-purpose AI assistant in AI Studio");
+
+    companion object {
+        fun fromRaw(raw: String?): AiTaskType =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: OUTREACH_WRITER
+    }
+}
+
+data class AiProviderProfile(
+    val id: String,
+    val label: String,
+    val providerType: String = AiProviderType.GEMINI_API.name,
+    val apiKey: String = "",
+    val modelName: String = "",
+    val baseUrl: String = "",
+    val systemPersona: String = "",
+    val enabled: Boolean = true,
+    val lastVerifiedText: String = "",
+    val lastLatencyMs: Long = 0L,
+) {
+    val typeEnum: AiProviderType get() = AiProviderType.fromRaw(providerType)
+    val effectiveModel: String get() = modelName.ifBlank { typeEnum.defaultModel }
+    val effectiveBaseUrl: String get() = baseUrl.ifBlank { typeEnum.defaultBaseUrl }
+}
+
+data class FirebaseHealthStatus(
+    val connected: Boolean = false,
+    val projectId: String = "",
+    val databaseId: String = "",
+    val signedInEmail: String = "",
+    val userId: String = "",
+    val latencyMs: Long = 0L,
+    val preferencesSynced: Boolean = false,
+    val checkedAtMs: Long = 0L,
+    val errorMessage: String = "",
+)
+
+// --- LIVE MAIL & CAMPAIGN UI MODELS ---
+
+enum class MailFolder(val label: String) {
+    INBOX("Inbox"),
+    UNREAD("Unread"),
+    STARRED("Starred"),
+    RECRUITERS("Recruiters"),
+    SENT("Sent"),
+    DRAFTS("Drafts"),
+    ALL_MAIL("All Mail"),
+}
+
+data class MailMessage(
+    val messageId: String,
+    val folderId: String = "",
+    val folderType: String = "INBOX",
+    val fromAddress: String,
+    val toAddress: String,
+    val ccAddress: String = "",
+    val subject: String,
+    val snippet: String,
+    val bodyText: String = "",
+    val receivedTimeMs: Long = 0L,
+    val unread: Boolean = false,
+    val starred: Boolean = false,
+    val hasAttachment: Boolean = false,
+)
+
+data class LocalMailDraft(
+    val id: String,
+    val toAddress: String = "",
+    val ccAddress: String = "",
+    val bccAddress: String = "",
+    val subject: String = "",
+    val bodyText: String = "",
+    val attachResume: Boolean = true,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+)
+
+data class CampaignFormState(
+    val quickPrompt: String = "",
+    val source: JobSourcePlatform = JobSourcePlatform.LINKEDIN_POSTS,
+    val jobTitles: String = "",
+    val location: String = "India",
+    val experienceLevel: String = "1-2 years",
+    val sortBy: SortOption = SortOption.TOP_MATCH,
+    val scrapeLimit: Int = 20,
+    val maxGoogleLookups: Int = 10,
+    val maxEmailsCap: Int = 15,
+    val autoSendEnabled: Boolean = false,
+)
+
+data class OutreachQueueState(
+    val active: Boolean = false,
+    val paused: Boolean = false,
+    val remainingCooldownSeconds: Int = 0,
+    val queuedCount: Int = 0,
+    val nextLeadTitle: String = "",
+    val nextLeadCompany: String = "",
+    val lastActionMessage: String = "Idle — leads hold for review until you send or enable Auto-Send.",
+)
+
+data class CreditUsageSummary(
+    val jobsScraped: Int = 0,
+    val emailsFoundFree: Int = 0,
+    val googleLookupsUsed: Int = 0,
+    val googleLookupCap: Int = 10,
+    val careerPagesFound: Int = 0,
+    val sourceLabel: String = "",
+    val note: String = "",
+)

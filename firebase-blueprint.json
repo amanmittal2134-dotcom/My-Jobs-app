@@ -1,0 +1,208 @@
+{
+  "entities": {
+    "WorkspacePreferences": {
+      "title": "WorkspacePreferences",
+      "description": "Non-secret workspace preferences synced across devices for the verified owner.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "ownerEmail": { "type": "string", "description": "Configured verified owner email." },
+        "darkTheme": { "type": "boolean", "description": "Whether dark mode is active." },
+        "accentColor": { "type": "string", "enum": ["INDIGO", "EMERALD", "BLUE", "AMBER", "ROSE", "VIOLET", "TEAL", "CORAL", "CYAN", "SLATE"] },
+        "uiStyle": { "type": "string", "enum": ["MATERIAL_EXPRESSIVE", "CUPERTINO_MINIMAL", "LINEAR_CRAFT", "NOTHING_MONO", "EDITORIAL_PAPER"] },
+        "dynamicColor": { "type": "boolean", "description": "Use Android 12+ Material You dynamic wallpaper color scheme when supported." },
+        "surfaceStyle": { "type": "string", "enum": ["DEFAULT", "AMOLED", "WARM", "TINTED"] },
+        "fontStyle": { "type": "string", "enum": ["PLUS_JAKARTA_SANS", "SPACE_GROTESK", "INTER", "OUTFIT", "DM_SANS", "MANROPE", "NUNITO", "POPPINS", "MERRIWEATHER", "JETBRAINS_MONO"] },
+        "fontScale": { "type": "number", "description": "Typography scale multiplier between 0.85 and 1.30." },
+        "compactDensity": { "type": "boolean", "description": "Whether compact spacing density is enabled." },
+        "dailyGoal": { "type": "integer", "description": "Daily outreach target count." },
+        "cooldownMinutes": { "type": "integer", "description": "Minutes between automated outgoing emails." },
+        "defaultSortOrder": { "type": "string", "enum": ["TOP_MATCH", "DATE"] },
+        "defaultScrapeLimit": { "type": "integer" },
+        "defaultGoogleCap": { "type": "integer" },
+        "defaultEmailsCap": { "type": "integer" },
+        "autoDraftAi": { "type": "boolean" },
+        "strictDuplicateGuard": { "type": "boolean" },
+        "confirmBeforeSend": { "type": "boolean" },
+        "includeSocialLinks": { "type": "boolean" },
+        "strictRelevanceFilter": { "type": "boolean" },
+        "linkedinPostsActorId": { "type": "string" },
+        "linkedinJobsActorId": { "type": "string" },
+        "naukriJobsActorId": { "type": "string" },
+        "googleSearchActorId": { "type": "string" },
+        "zohoRegion": { "type": "string", "enum": ["in", "com", "eu", "com.au", "jp", "ca", "sa"] },
+        "zohoClientId": { "type": "string" },
+        "zohoAccountEmail": { "type": "string" },
+        "zohoAuthMode": { "type": "string", "enum": ["OAUTH", "SMTP_IMAP"] },
+        "senderFullName": { "type": "string" },
+        "senderEmail": { "type": "string" },
+        "senderPhone": { "type": "string" },
+        "senderPortfolioUrl": { "type": "string" },
+        "senderLinkedinUrl": { "type": "string" },
+        "senderGithubUrl": { "type": "string" },
+        "senderSignature": { "type": "string" },
+        "defaultResumeId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "ownerEmail", "darkTheme", "accentColor", "dailyGoal", "cooldownMinutes", "zohoRegion", "zohoAuthMode", "createdAt", "updatedAt"]
+    },
+    "EncryptedVault": {
+      "title": "EncryptedVault",
+      "description": "PBKDF2-SHA256 + AES-256-GCM encrypted backup of Apify tokens and Zoho Mail credentials.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "version": { "type": "integer" },
+        "iterations": { "type": "integer" },
+        "saltB64": { "type": "string" },
+        "ivB64": { "type": "string" },
+        "ciphertextB64": { "type": "string" },
+        "keyCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "version", "iterations", "saltB64", "ivB64", "ciphertextB64", "keyCount", "createdAt", "updatedAt"]
+    },
+    "JobLead": {
+      "title": "JobLead",
+      "description": "A scraped job opportunity or directly looked-up company lead.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "jobTitle": { "type": "string" },
+        "companyName": { "type": "string" },
+        "normalizedCompany": { "type": "string" },
+        "location": { "type": "string" },
+        "experience": { "type": "string" },
+        "jobUrl": { "type": "string" },
+        "contactName": { "type": "string" },
+        "contactEmail": { "type": "string" },
+        "careerUrl": { "type": "string" },
+        "detectedSkills": { "type": "array" },
+        "jobDescription": { "type": "string" },
+        "sourcePlatform": { "type": "string", "enum": ["LINKEDIN_POSTS", "LINKEDIN_JOBS", "NAUKRI_JOBS", "DIRECT_LOOKUP"] },
+        "emailSource": { "type": "string", "enum": ["TEXT", "CACHE", "GOOGLE", "NONE"] },
+        "status": { "type": "string", "enum": ["READY", "CAREER_PAGE", "FILTERED", "NO_EMAIL", "DUPLICATE", "SENT", "SKIPPED", "REPLIED", "BOUNCED", "APPLIED_MANUAL"] },
+        "draftSubject": { "type": "string" },
+        "draftBody": { "type": "string" },
+        "sentMessageId": { "type": "string" },
+        "apifyRunId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "jobTitle", "companyName", "normalizedCompany", "sourcePlatform", "emailSource", "status", "createdAt", "updatedAt"]
+    },
+    "CompanyContactCache": {
+      "title": "CompanyContactCache",
+      "description": "Cached company HR email and career page URL for 0-credit reuse.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "companyName": { "type": "string" },
+        "normalizedCompany": { "type": "string" },
+        "contactEmail": { "type": "string" },
+        "careerUrl": { "type": "string" },
+        "emailSource": { "type": "string", "enum": ["TEXT", "CACHE", "GOOGLE", "NONE"] },
+        "emailedCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "companyName", "normalizedCompany", "emailSource", "emailedCount", "createdAt", "updatedAt"]
+    },
+    "ResumeRecord": {
+      "title": "ResumeRecord",
+      "description": "Uploaded PDF resume metadata, extracted skills, and secure attachment payload.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "fileName": { "type": "string" },
+        "sizeBytes": { "type": "integer" },
+        "candidateName": { "type": "string" },
+        "candidateSummary": { "type": "string" },
+        "extractedSkills": { "type": "array" },
+        "extractedText": { "type": "string" },
+        "primaryResume": { "type": "boolean" },
+        "pdfBase64": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "fileName", "sizeBytes", "primaryResume", "createdAt", "updatedAt"]
+    },
+    "CampaignRun": {
+      "title": "CampaignRun",
+      "description": "Summary of a scraper campaign run and its credit usage.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "sourcePlatform": { "type": "string", "enum": ["LINKEDIN_POSTS", "LINKEDIN_JOBS", "NAUKRI_JOBS", "DIRECT_LOOKUP"] },
+        "jobTitles": { "type": "string" },
+        "location": { "type": "string" },
+        "experienceLevel": { "type": "string" },
+        "sortBy": { "type": "string", "enum": ["TOP_MATCH", "DATE"] },
+        "scrapeLimit": { "type": "integer" },
+        "maxGoogleLookups": { "type": "integer" },
+        "maxEmailsCap": { "type": "integer" },
+        "autoSendEnabled": { "type": "boolean" },
+        "jobsScraped": { "type": "integer" },
+        "emailsFoundFree": { "type": "integer" },
+        "googleLookupsUsed": { "type": "integer" },
+        "careerPagesFound": { "type": "integer" },
+        "status": { "type": "string", "enum": ["RUNNING", "COMPLETED", "FAILED"] },
+        "summaryNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "sourcePlatform", "jobTitles", "sortBy", "scrapeLimit", "maxGoogleLookups", "maxEmailsCap", "autoSendEnabled", "jobsScraped", "emailsFoundFree", "googleLookupsUsed", "careerPagesFound", "status", "createdAt", "updatedAt"]
+    },
+    "AiTrainingProfile": {
+      "title": "AiTrainingProfile",
+      "description": "User-authored AI master instructions, tone, custom prompts, knowledge base, and chat-learned rules synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "masterInstructions": { "type": "string" },
+        "writingTone": { "type": "string" },
+        "avoidPhrases": { "type": "string" },
+        "outreachPrompt": { "type": "string" },
+        "mailReplyPrompt": { "type": "string" },
+        "jobFilterPrompt": { "type": "string" },
+        "knowledgeBaseText": { "type": "string" },
+        "trainedRules": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/WorkspacePreferences" },
+      "description": "Synced non-secret workspace preferences document (prefId = 'workspace')."
+    },
+    "/users/{userId}/vault/{vaultId}": {
+      "schema": { "$ref": "#/entities/EncryptedVault" },
+      "description": "PBKDF2-SHA256 + AES-256-GCM encrypted credentials backup (vaultId = 'credentials')."
+    },
+    "/users/{userId}/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/JobLead" },
+      "description": "Scraped and enriched job leads for outreach and tracking."
+    },
+    "/users/{userId}/company_cache/{companyKey}": {
+      "schema": { "$ref": "#/entities/CompanyContactCache" },
+      "description": "Deduplicated company HR contact and career page cache."
+    },
+    "/users/{userId}/resumes/{resumeId}": {
+      "schema": { "$ref": "#/entities/ResumeRecord" },
+      "description": "Uploaded PDF resumes with extracted skills and profile data."
+    },
+    "/users/{userId}/campaigns/{campaignId}": {
+      "schema": { "$ref": "#/entities/CampaignRun" },
+      "description": "Campaign execution history and credit usage summaries."
+    },
+    "/users/{userId}/ai_training/{trainingId}": {
+      "schema": { "$ref": "#/entities/AiTrainingProfile" },
+      "description": "Synced AI Brain instructions, custom prompts, knowledge base, and learned training rules (trainingId = 'brain')."
+    }
+  }
+}

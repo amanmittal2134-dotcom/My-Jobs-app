@@ -1,0 +1,384 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED PRIMITIVES ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Strict verified owner check: requires verified Google email matching the single owner account
+    // AND matching the scoped {userId} path parameter.
+    function isVerifiedOwner(userId) {
+      return isSignedIn() &&
+             request.auth.uid == userId &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email is string &&
+             request.auth.token.email.lower() == 'amanmittal2134@gmail.com';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function optString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function optStringList(data, key, maxItems) {
+      return !(key in data) || (
+        data[key] is list &&
+        data[key].size() <= maxItems &&
+        (data[key].size() == 0 || data[key][0] is string)
+      );
+    }
+
+    function optBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function optIntRange(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is int && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function optNumberRange(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function optEnum(data, key, allowed) {
+      return !(key in data) || (data[key] in allowed);
+    }
+
+    // --- VALIDATION BLUEPRINTS ---
+
+    function isValidPreferences(data, userId) {
+      return data.userId == userId &&
+             data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200 &&
+             data.darkTheme is bool &&
+             data.accentColor in ['INDIGO', 'EMERALD', 'BLUE', 'AMBER', 'ROSE', 'VIOLET', 'TEAL', 'CORAL', 'CYAN', 'SLATE'] &&
+             optEnum(data, 'uiStyle', ['MATERIAL_EXPRESSIVE', 'CUPERTINO_MINIMAL', 'LINEAR_CRAFT', 'NOTHING_MONO', 'EDITORIAL_PAPER']) &&
+             optBool(data, 'dynamicColor') &&
+             optEnum(data, 'surfaceStyle', ['DEFAULT', 'AMOLED', 'WARM', 'TINTED']) &&
+             optEnum(data, 'fontStyle', ['PLUS_JAKARTA_SANS', 'SPACE_GROTESK', 'INTER', 'OUTFIT', 'DM_SANS', 'MANROPE', 'NUNITO', 'POPPINS', 'MERRIWEATHER', 'JETBRAINS_MONO']) &&
+             optNumberRange(data, 'fontScale', 0.85, 1.30) &&
+             optBool(data, 'compactDensity') &&
+             data.dailyGoal is int && data.dailyGoal >= 1 && data.dailyGoal <= 500 &&
+             data.cooldownMinutes is int && data.cooldownMinutes >= 1 && data.cooldownMinutes <= 60 &&
+             optEnum(data, 'defaultSortOrder', ['TOP_MATCH', 'DATE']) &&
+             optIntRange(data, 'defaultScrapeLimit', 1, 200) &&
+             optIntRange(data, 'defaultGoogleCap', 0, 200) &&
+             optIntRange(data, 'defaultEmailsCap', 0, 500) &&
+             optBool(data, 'autoDraftAi') &&
+             optBool(data, 'strictDuplicateGuard') &&
+             optBool(data, 'confirmBeforeSend') &&
+             optBool(data, 'includeSocialLinks') &&
+             optBool(data, 'strictRelevanceFilter') &&
+             data.zohoRegion in ['in', 'com', 'eu', 'com.au', 'jp', 'ca', 'sa'] &&
+             data.zohoAuthMode in ['OAUTH', 'SMTP_IMAP'] &&
+             optString(data, 'linkedinPostsActorId', 200) &&
+             optString(data, 'linkedinJobsActorId', 200) &&
+             optString(data, 'naukriJobsActorId', 200) &&
+             optString(data, 'googleSearchActorId', 200) &&
+             optString(data, 'zohoClientId', 200) &&
+             optString(data, 'zohoAccountEmail', 200) &&
+             optString(data, 'senderFullName', 150) &&
+             optString(data, 'senderEmail', 200) &&
+             optString(data, 'senderPhone', 60) &&
+             optString(data, 'senderPortfolioUrl', 300) &&
+             optString(data, 'senderLinkedinUrl', 300) &&
+             optString(data, 'senderGithubUrl', 300) &&
+             optString(data, 'senderSignature', 1500) &&
+             optString(data, 'defaultResumeId', 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidVault(data, userId) {
+      return data.userId == userId &&
+             data.version is int && data.version >= 1 && data.version <= 10 &&
+             data.iterations is int && data.iterations >= 100000 && data.iterations <= 1000000 &&
+             data.saltB64 is string && data.saltB64.size() >= 16 && data.saltB64.size() <= 128 &&
+             data.ivB64 is string && data.ivB64.size() >= 12 && data.ivB64.size() <= 64 &&
+             data.ciphertextB64 is string && data.ciphertextB64.size() >= 16 && data.ciphertextB64.size() <= 200000 &&
+             data.keyCount is int && data.keyCount >= 0 && data.keyCount <= 100 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidLead(data, userId) {
+      return data.userId == userId &&
+             data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 300 &&
+             data.companyName is string && data.companyName.size() <= 200 &&
+             data.normalizedCompany is string && data.normalizedCompany.size() <= 200 &&
+             data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'DIRECT_LOOKUP'] &&
+             data.emailSource in ['TEXT', 'CACHE', 'GOOGLE', 'NONE'] &&
+             data.status in ['READY', 'CAREER_PAGE', 'FILTERED', 'NO_EMAIL', 'DUPLICATE', 'SENT', 'SKIPPED', 'REPLIED', 'BOUNCED', 'APPLIED_MANUAL'] &&
+             optString(data, 'location', 200) &&
+             optString(data, 'experience', 100) &&
+             optString(data, 'jobUrl', 1000) &&
+             optString(data, 'contactName', 150) &&
+             optString(data, 'contactEmail', 250) &&
+             optString(data, 'careerUrl', 1000) &&
+             optStringList(data, 'detectedSkills', 25) &&
+             optString(data, 'jobDescription', 15000) &&
+             optString(data, 'draftSubject', 300) &&
+             optString(data, 'draftBody', 15000) &&
+             optString(data, 'sentMessageId', 300) &&
+             optString(data, 'apifyRunId', 128) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCompanyCache(data, userId) {
+      return data.userId == userId &&
+             data.companyName is string && data.companyName.size() >= 1 && data.companyName.size() <= 200 &&
+             data.normalizedCompany is string && data.normalizedCompany.size() >= 1 && data.normalizedCompany.size() <= 200 &&
+             data.emailSource in ['TEXT', 'CACHE', 'GOOGLE', 'NONE'] &&
+             data.emailedCount is int && data.emailedCount >= 0 && data.emailedCount <= 10000 &&
+             optString(data, 'contactEmail', 250) &&
+             optString(data, 'careerUrl', 1000) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidResume(data, userId) {
+      return data.userId == userId &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 20000000 &&
+             data.primaryResume is bool &&
+             optString(data, 'candidateName', 150) &&
+             optString(data, 'candidateSummary', 2000) &&
+             optStringList(data, 'extractedSkills', 35) &&
+             optString(data, 'extractedText', 25000) &&
+             optString(data, 'pdfBase64', 750000) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCampaign(data, userId) {
+      return data.userId == userId &&
+             data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'DIRECT_LOOKUP'] &&
+             data.jobTitles is string && data.jobTitles.size() >= 1 && data.jobTitles.size() <= 300 &&
+             data.sortBy in ['TOP_MATCH', 'DATE'] &&
+             data.scrapeLimit is int && data.scrapeLimit >= 1 && data.scrapeLimit <= 200 &&
+             data.maxGoogleLookups is int && data.maxGoogleLookups >= 0 && data.maxGoogleLookups <= 200 &&
+             data.maxEmailsCap is int && data.maxEmailsCap >= 0 && data.maxEmailsCap <= 500 &&
+             data.autoSendEnabled is bool &&
+             data.jobsScraped is int && data.jobsScraped >= 0 && data.jobsScraped <= 1000 &&
+             data.emailsFoundFree is int && data.emailsFoundFree >= 0 && data.emailsFoundFree <= 1000 &&
+             data.googleLookupsUsed is int && data.googleLookupsUsed >= 0 && data.googleLookupsUsed <= 1000 &&
+             data.careerPagesFound is int && data.careerPagesFound >= 0 && data.careerPagesFound <= 1000 &&
+             data.status in ['RUNNING', 'COMPLETED', 'FAILED'] &&
+             optString(data, 'location', 200) &&
+             optString(data, 'experienceLevel', 100) &&
+             optString(data, 'summaryNote', 1000) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAiTraining(data, userId) {
+      return data.userId == userId &&
+             optString(data, 'masterInstructions', 12000) &&
+             optString(data, 'writingTone', 120) &&
+             optString(data, 'avoidPhrases', 2000) &&
+             optString(data, 'outreachPrompt', 4000) &&
+             optString(data, 'mailReplyPrompt', 4000) &&
+             optString(data, 'jobFilterPrompt', 4000) &&
+             optString(data, 'knowledgeBaseText', 20000) &&
+             optStringList(data, 'trainedRules', 60) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- USER-SCOPED COLLECTIONS ---
+    match /users/{userId} {
+
+      // 1. Workspace Preferences (non-secret cross-device sync)
+      match /preferences/{prefId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(prefId);
+        allow list: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+                         prefId == 'workspace' &&
+                         incoming().keys().hasAll(['userId', 'ownerEmail', 'darkTheme', 'accentColor', 'dailyGoal', 'cooldownMinutes', 'zohoRegion', 'zohoAuthMode', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'ownerEmail', 'darkTheme', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
+                           'dailyGoal', 'cooldownMinutes', 'defaultSortOrder', 'defaultScrapeLimit', 'defaultGoogleCap', 'defaultEmailsCap',
+                           'autoDraftAi', 'strictDuplicateGuard', 'confirmBeforeSend', 'includeSocialLinks', 'strictRelevanceFilter',
+                           'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'googleSearchActorId',
+                           'zohoRegion', 'zohoClientId', 'zohoAccountEmail', 'zohoAuthMode',
+                           'senderFullName', 'senderEmail', 'senderPhone', 'senderPortfolioUrl',
+                           'senderLinkedinUrl', 'senderGithubUrl', 'senderSignature', 'defaultResumeId',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidPreferences(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) &&
+                         prefId == 'workspace' &&
+                         isValidPreferences(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'ownerEmail', 'darkTheme', 'accentColor', 'uiStyle', 'dynamicColor', 'surfaceStyle', 'fontStyle', 'fontScale', 'compactDensity',
+                           'dailyGoal', 'cooldownMinutes', 'defaultSortOrder', 'defaultScrapeLimit', 'defaultGoogleCap', 'defaultEmailsCap',
+                           'autoDraftAi', 'strictDuplicateGuard', 'confirmBeforeSend', 'includeSocialLinks', 'strictRelevanceFilter',
+                           'linkedinPostsActorId', 'linkedinJobsActorId', 'naukriJobsActorId', 'googleSearchActorId',
+                           'zohoRegion', 'zohoClientId', 'zohoAccountEmail', 'zohoAuthMode',
+                           'senderFullName', 'senderEmail', 'senderPhone', 'senderPortfolioUrl',
+                           'senderLinkedinUrl', 'senderGithubUrl', 'senderSignature', 'defaultResumeId',
+                           'updatedAt'
+                         ]);
+        allow delete: if isVerifiedOwner(userId) && prefId == 'workspace';
+      }
+
+      // 2. Cross-Device Encrypted Credentials Vault (PBKDF2-SHA256 + AES-256-GCM)
+      match /vault/{vaultId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(vaultId);
+        allow list: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+                         vaultId == 'credentials' &&
+                         incoming().keys().hasAll(['userId', 'version', 'iterations', 'saltB64', 'ivB64', 'ciphertextB64', 'keyCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'version', 'iterations', 'saltB64', 'ivB64', 'ciphertextB64', 'keyCount', 'createdAt', 'updatedAt']) &&
+                         isValidVault(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) &&
+                         vaultId == 'credentials' &&
+                         isValidVault(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['version', 'iterations', 'saltB64', 'ivB64', 'ciphertextB64', 'keyCount', 'updatedAt']);
+        allow delete: if isVerifiedOwner(userId) && vaultId == 'credentials';
+      }
+
+      // 3. Scraped & Enriched Job Leads
+      match /leads/{leadId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(leadId);
+        allow list: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+                         isValidId(leadId) &&
+                         incoming().keys().hasAll(['userId', 'jobTitle', 'companyName', 'normalizedCompany', 'sourcePlatform', 'emailSource', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'jobTitle', 'companyName', 'normalizedCompany', 'location', 'experience',
+                           'jobUrl', 'contactName', 'contactEmail', 'careerUrl', 'detectedSkills',
+                           'jobDescription', 'sourcePlatform', 'emailSource', 'status',
+                           'draftSubject', 'draftBody', 'sentMessageId', 'apifyRunId',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidLead(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) &&
+                         isValidId(leadId) &&
+                         isValidLead(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'jobTitle', 'companyName', 'normalizedCompany', 'location', 'experience',
+                           'contactName', 'contactEmail', 'careerUrl', 'detectedSkills',
+                           'emailSource', 'status', 'draftSubject', 'draftBody', 'sentMessageId', 'updatedAt'
+                         ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(leadId);
+      }
+
+      // 4. Deduplicated Company Contact Cache
+      match /company_cache/{companyKey} {
+        allow get: if isVerifiedOwner(userId) && isValidId(companyKey);
+        allow list: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+                         isValidId(companyKey) &&
+                         incoming().keys().hasAll(['userId', 'companyName', 'normalizedCompany', 'emailSource', 'emailedCount', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'companyName', 'normalizedCompany', 'contactEmail', 'careerUrl', 'emailSource', 'emailedCount', 'createdAt', 'updatedAt']) &&
+                         isValidCompanyCache(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) &&
+                         isValidId(companyKey) &&
+                         isValidCompanyCache(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'contactEmail', 'careerUrl', 'emailSource', 'emailedCount', 'updatedAt']);
+        allow delete: if isVerifiedOwner(userId) && isValidId(companyKey);
+      }
+
+      // 5. Resume Vault
+      match /resumes/{resumeId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(resumeId);
+        allow list: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+                         isValidId(resumeId) &&
+                         incoming().keys().hasAll(['userId', 'fileName', 'sizeBytes', 'primaryResume', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'fileName', 'sizeBytes', 'candidateName', 'candidateSummary', 'extractedSkills', 'extractedText', 'primaryResume', 'pdfBase64', 'createdAt', 'updatedAt']) &&
+                         isValidResume(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) &&
+                         isValidId(resumeId) &&
+                         isValidResume(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['fileName', 'candidateName', 'candidateSummary', 'extractedSkills', 'extractedText', 'primaryResume', 'updatedAt']);
+        allow delete: if isVerifiedOwner(userId) && isValidId(resumeId);
+      }
+
+      // 6. Campaign Runs & Credit Summaries
+      match /campaigns/{campaignId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(campaignId);
+        allow list: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+                         isValidId(campaignId) &&
+                         incoming().keys().hasAll(['userId', 'sourcePlatform', 'jobTitles', 'sortBy', 'scrapeLimit', 'maxGoogleLookups', 'maxEmailsCap', 'autoSendEnabled', 'jobsScraped', 'emailsFoundFree', 'googleLookupsUsed', 'careerPagesFound', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'sourcePlatform', 'jobTitles', 'location', 'experienceLevel',
+                           'sortBy', 'scrapeLimit', 'maxGoogleLookups', 'maxEmailsCap', 'autoSendEnabled',
+                           'jobsScraped', 'emailsFoundFree', 'googleLookupsUsed', 'careerPagesFound',
+                           'status', 'summaryNote', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidCampaign(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) &&
+                         isValidId(campaignId) &&
+                         isValidCampaign(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'jobsScraped', 'emailsFoundFree', 'googleLookupsUsed', 'careerPagesFound',
+                           'status', 'summaryNote', 'updatedAt'
+                         ]);
+        allow delete: if isVerifiedOwner(userId) && isValidId(campaignId);
+      }
+
+      // 7. AI Brain & Training Profile (Master instructions, prompts, knowledge base, chat-learned rules)
+      match /ai_training/{trainingId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(trainingId);
+        allow list: if isVerifiedOwner(userId);
+        allow create: if isVerifiedOwner(userId) &&
+                         trainingId == 'brain' &&
+                         incoming().keys().hasAll(['userId', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'masterInstructions', 'writingTone', 'avoidPhrases',
+                           'outreachPrompt', 'mailReplyPrompt', 'jobFilterPrompt',
+                           'knowledgeBaseText', 'trainedRules', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidAiTraining(incoming(), userId);
+        allow update: if isVerifiedOwner(userId) &&
+                         trainingId == 'brain' &&
+                         isValidAiTraining(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'masterInstructions', 'writingTone', 'avoidPhrases',
+                           'outreachPrompt', 'mailReplyPrompt', 'jobFilterPrompt',
+                           'knowledgeBaseText', 'trainedRules', 'updatedAt'
+                         ]);
+        allow delete: if isVerifiedOwner(userId) && trainingId == 'brain';
+      }
+    }
+  }
+}
