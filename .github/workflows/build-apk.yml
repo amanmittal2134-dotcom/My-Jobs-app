@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -42,14 +45,44 @@ jobs:
             exit 1
           fi
 
-      - name: Prepare debug keystore
+      - name: Prepare debug keystore & verify SHA-1
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 || vars.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ -f debug.keystore.base64 ]; then
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 -d -i > debug.keystore
+            echo "Restored debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64."
+          elif [ -f debug.keystore.base64 ]; then
             base64 -d -i debug.keystore.base64 > debug.keystore
-          elif [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v -keystore debug.keystore -storepass android \
-              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
-              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "Restored debug.keystore from repository debug.keystore.base64."
+          elif [ -f debug.keystore ]; then
+            echo "Using existing debug.keystore from repository."
+          else
+            echo "::error::Missing debug.keystore.base64! Generating a random keystore breaks Google Sign-In because its SHA-1 will not match Firebase. Add a GitHub Actions Secret named DEBUG_KEYSTORE_BASE64 containing the contents of debug.keystore.base64 from AI Studio (Settings -> Secrets and variables -> Actions -> New repository secret), then re-run."
+            exit 1
+          fi
+
+          ACTUAL_SHA1="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android 2>/dev/null | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]')"
+          echo "Active debug.keystore SHA-1: ${ACTUAL_SHA1:-unknown}"
+          if [ -n "$ACTUAL_SHA1" ] && [ -f app/google-services.json ]; then
+            ACTUAL_HEX="$(printf '%s' "$ACTUAL_SHA1" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+            python3 - "$ACTUAL_HEX" "$ACTUAL_SHA1" <<'PY'
+          import json, sys
+          actual_hex, actual_sha1 = sys.argv[1], sys.argv[2]
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          hashes = set()
+          for client in data.get("client", []):
+              for oauth in client.get("oauth_client", []):
+                  android_info = oauth.get("android_info") or {}
+                  h = android_info.get("certificate_hash")
+                  if h:
+                      hashes.add(h.strip().lower())
+          if actual_hex in hashes:
+              print(f"Keystore SHA-1 ({actual_sha1}) matches app/google-services.json.")
+          else:
+              print(f"::warning::Keystore SHA-1 ({actual_sha1}) does NOT match certificate_hash in app/google-services.json ({sorted(hashes)}). Google Sign-In will fail until you either supply AI Studio's debug.keystore.base64 in DEBUG_KEYSTORE_BASE64 or add {actual_sha1} in Firebase Console -> Project Settings -> Android app -> Add fingerprint.")
+          PY
           fi
 
       - name: Accept Android SDK licenses
@@ -63,10 +96,32 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:assembleDebug --no-daemon
 
-      - name: Upload RelayDesk APK
+      - name: Verify APK signature & integrity
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_PATH"
+          fi
+
+      - name: Upload RelayDesk APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: RelayDesk-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish direct RelayDesk.apk to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk RelayDesk.apk
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release upload latest-apk RelayDesk.apk --clobber
+          else
+            gh release create latest-apk RelayDesk.apk \
+              --title "RelayDesk APK (Latest)" \
+              --notes "Direct installable Android APK (no ZIP extraction needed)."
+          fi

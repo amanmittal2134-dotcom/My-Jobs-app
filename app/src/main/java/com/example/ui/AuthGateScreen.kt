@@ -1,5 +1,8 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -60,6 +64,7 @@ import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.security.DEFAULT_VERIFIED_OWNER_EMAIL
 import com.example.security.attemptAutoSignIn
+import com.example.security.getInstalledAppSha1
 import com.example.security.onGoogleSignInClicked
 import com.example.security.signOutAccount
 import com.example.ui.theme.LocalDesignTokens
@@ -172,24 +177,57 @@ fun AuthGateScreen(
                 .padding(top = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            val appSha1 = remember(context) { getInstalledAppSha1(context) }
+            var copiedSha1 by remember { mutableStateOf(false) }
+
             if (errorMessage != null) {
                 Surface(
                     shape = tokens.innerTileShape,
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = errorMessage.orEmpty(),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    Column(
                         modifier = Modifier.padding(14.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = errorMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                        if (appSha1.isNotBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "SHA-1: $appSha1",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("RelayDesk SHA-1", appSha1))
+                                        copiedSha1 = true
+                                    },
+                                ) {
+                                    Text(if (copiedSha1) "Copied" else "Copy SHA-1")
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
             Button(
                 onClick = {
                     errorMessage = null
+                    copiedSha1 = false
                     isSigningIn = true
                     onGoogleSignInClicked(
                         context = context,
@@ -203,8 +241,11 @@ fun AuthGateScreen(
                             errorMessage = msg
                         },
                         scope = scope,
-                        onAuthCancelled = {
+                        onAuthCancelled = { hint ->
                             isSigningIn = false
+                            if (!hint.isNullOrBlank()) {
+                                errorMessage = hint
+                            }
                         },
                     )
                 },
