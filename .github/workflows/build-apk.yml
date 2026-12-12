@@ -11,21 +11,41 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Restore google-services.json
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -f app/google-services.json ]; then
+            echo "Found app/google-services.json in repository."
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            trimmed="$(printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '[:space:]')"
+            case "$trimmed" in
+              \{*)
+                printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+                ;;
+              *)
+                printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d -i > app/google-services.json
+                ;;
+            esac
+            echo "Restored app/google-services.json from GitHub Secret."
+          else
+            echo "::error::Missing app/google-services.json! Add a GitHub Actions Repository Secret named GOOGLE_SERVICES_JSON containing the full text of app/google-services.json from AI Studio (Settings -> Secrets and variables -> Actions -> New repository secret), then re-run this workflow."
+            exit 1
+          fi
 
       - name: Prepare debug keystore
         run: |
           if [ -f debug.keystore.base64 ]; then
-            base64 --decode debug.keystore.base64 > debug.keystore
+            base64 -d -i debug.keystore.base64 > debug.keystore
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore -storepass android \
               -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
