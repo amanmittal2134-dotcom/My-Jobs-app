@@ -166,6 +166,48 @@ object ApifyNormalizer {
         }
     }
 
+    private val SALARY_SNIPPET_PATTERNS = listOf(
+        // INR LPA / Lakhs / Lacs / L.P.A.
+        Regex(
+            """(?:₹|INR|Rs\.?)?\s*\d{1,3}(?:\.\d{1,2})?\s*(?:[-–to]{1,4}\s*(?:₹|INR|Rs\.?)?\s*\d{1,3}(?:\.\d{1,2})?)?\s*(?:LPA|L\.P\.A\.?|Lakhs?(?:\s*P\.?A\.?)?|Lacs?(?:\s*P\.?A\.?)?|Lac(?:\s*P\.?A\.?)?)\b""",
+            RegexOption.IGNORE_CASE,
+        ),
+        // USD / EUR / GBP k-notation or full numbers (e.g. $90k - $120k, $90,000 - $130,000 / yr or / hr)
+        Regex(
+            """(?:[$£€]|USD|EUR|GBP)\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\s*[kK]?(?:\s*(?:[-–to]{1,4})\s*(?:[$£€]|USD|EUR|GBP)?\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\s*[kK]?)?(?:\s*(?:/|\bper\b)?\s*(?:yr|year|annum|pa|p\.a\.|mo|month|hr|hour)\b)?""",
+            RegexOption.IGNORE_CASE,
+        ),
+        // INR numeric with currency prefix (e.g. ₹60,000 - ₹90,000 / month, ₹12,00,000 p.a., ₹40k/mo)
+        Regex(
+            """(?:₹|INR|Rs\.?)\s*\d[\d,]*(?:\.\d{1,2})?\s*[kK]?(?:\s*(?:[-–to]{1,4})\s*(?:₹|INR|Rs\.?)?\s*\d[\d,]*(?:\.\d{1,2})?\s*[kK]?)?(?:\s*(?:/|\bper\b)?\s*(?:yr|year|annum|pa|p\.a\.|mo|month|pm|p\.m\.)\b)?""",
+            RegexOption.IGNORE_CASE,
+        ),
+        // Monthly k-notation (e.g. 50k - 80k / month)
+        Regex(
+            """\b\d{2,3}\s*[kK]\s*(?:[-–to]{1,4}\s*\d{2,3}\s*[kK]\s*)?(?:/|\bper\b)\s*(?:mo|month|yr|year|annum)\b""",
+            RegexOption.IGNORE_CASE,
+        ),
+    )
+
+    /**
+     * Extracts the clearest compensation / salary range snippet from scraped job text (0 credits).
+     */
+    fun extractSalaryText(text: String): String {
+        if (text.isBlank()) return ""
+        val cleaned = URL_REGEX.replace(text, " ")
+            .replace(Regex("""\s+"""), " ")
+        for (pattern in SALARY_SNIPPET_PATTERNS) {
+            val match = pattern.find(cleaned)?.value?.trim()?.trim(',', ';', '.', '|')
+            if (!match.isNullOrBlank() && !match.equals("not disclosed", ignoreCase = true)) {
+                val digits = match.filter { it.isDigit() }
+                if (digits.isNotEmpty() && !(digits.length == 4 && digits.toIntOrNull() in 1990..2035)) {
+                    return match.take(90)
+                }
+            }
+        }
+        return ""
+    }
+
     /**
      * Extracts a direct career/ATS application page URL from raw text (0 credits).
      */

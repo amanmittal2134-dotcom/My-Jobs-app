@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,8 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
@@ -36,10 +39,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.WorkspacePreferences
 
 enum class ThemeMode(
     val key: String,
@@ -284,110 +289,304 @@ val LocalDesignTokens = staticCompositionLocalOf {
 
 val LocalIsDarkTheme = staticCompositionLocalOf { false }
 
+@Immutable
+data class GradientSpec(
+    val mode: GradientMode = GradientMode.NONE,
+    val stops: List<Color> = emptyList(),
+    val direction: GradientDirection = GradientDirection.DIAGONAL,
+    val applyToBackdrop: Boolean = true,
+    val applyToButtons: Boolean = true,
+) {
+    val isActive: Boolean get() = mode != GradientMode.NONE && stops.size >= 2
+    val showsBackdrop: Boolean get() = isActive && applyToBackdrop
+    val usesButtonGradient: Boolean get() = isActive && applyToButtons
+
+    fun toBrush(overrideColors: List<Color> = stops): Brush {
+        val colors = when {
+            overrideColors.size >= 2 -> overrideColors
+            overrideColors.size == 1 -> listOf(overrideColors.first(), overrideColors.first())
+            else -> listOf(Color(0xFF4F46E5), Color(0xFF06B6D4))
+        }
+        return when (direction) {
+            GradientDirection.VERTICAL -> Brush.verticalGradient(colors)
+            GradientDirection.HORIZONTAL -> Brush.horizontalGradient(colors)
+            GradientDirection.DIAGONAL -> Brush.linearGradient(colors)
+            GradientDirection.RADIAL -> Brush.radialGradient(colors)
+        }
+    }
+
+    fun toRimBrush(isDark: Boolean): Brush {
+        val colors = if (stops.size >= 2) {
+            stops.map { it.copy(alpha = if (isDark) 0.42f else 0.34f) }
+        } else {
+            listOf(Color.White.copy(alpha = 0.2f), Color.White.copy(alpha = 0.1f))
+        }
+        return Brush.linearGradient(colors)
+    }
+}
+
+val LocalGradientSpec = staticCompositionLocalOf { GradientSpec() }
+
+@Immutable
+data class GlassSpec(
+    val enabled: Boolean = true,
+    val intensity: Float = 1.0f,
+    val blurRadiusDp: Dp = 20.dp,
+    val isFullLiquidStyle: Boolean = false,
+) {
+    val clampedIntensity: Float get() = intensity.coerceIn(0.45f, 1.5f)
+}
+
+val LocalGlassSpec = staticCompositionLocalOf { GlassSpec() }
+
+fun resolveGlassSpec(preferences: WorkspacePreferences): GlassSpec {
+    val uiStyle = UiStyle.fromKey(preferences.uiStyle)
+    val isFullLiquid = uiStyle == UiStyle.LIQUID_GLASS
+    val enabled = isFullLiquid || preferences.frostedGlassWidgets
+    val intensity = preferences.glassBlurIntensity.toFloat().coerceIn(0.45f, 1.5f)
+    val blurDp = if (!enabled) 0.dp else (18f * intensity).dp
+    return GlassSpec(
+        enabled = enabled,
+        intensity = intensity,
+        blurRadiusDp = blurDp,
+        isFullLiquidStyle = isFullLiquid,
+    )
+}
+
+fun resolveGradientSpec(preferences: WorkspacePreferences): GradientSpec {
+    val mode = GradientMode.fromKey(preferences.gradientMode)
+    val direction = GradientDirection.fromKey(preferences.gradientDirection)
+    val stops: List<Color> = when (mode) {
+        GradientMode.NONE -> emptyList()
+        GradientMode.DUAL -> {
+            val preset = GradientPreset.fromKey(preferences.gradientPresetKey, preferTriple = false)
+            if (preset.isTriple) preset.stops.take(2) else preset.stops
+        }
+        GradientMode.TRIPLE -> {
+            val preset = GradientPreset.fromKey(preferences.gradientPresetKey, preferTriple = true)
+            if (preset.isTriple) preset.stops else listOf(preset.stops[0], lerp(preset.stops[0], preset.stops[1], 0.5f), preset.stops[1])
+        }
+        GradientMode.CUSTOM -> {
+            val c1 = parseHexColorOrNull(preferences.customGradientStop1Hex) ?: Color(0xFF4F46E5)
+            val c2 = parseHexColorOrNull(preferences.customGradientStop2Hex) ?: Color(0xFF06B6D4)
+            if (preferences.customGradientUseTriple) {
+                val c3 = parseHexColorOrNull(preferences.customGradientStop3Hex) ?: Color(0xFFEC4899)
+                listOf(c1, c2, c3)
+            } else {
+                listOf(c1, c2)
+            }
+        }
+    }
+    return GradientSpec(
+        mode = mode,
+        stops = stops,
+        direction = direction,
+        applyToBackdrop = preferences.gradientApplyBackdrop,
+        applyToButtons = preferences.gradientApplyButtons,
+    )
+}
+
+@Composable
+fun GradientAppBackdrop(
+    isDark: Boolean,
+    gradientSpec: GradientSpec,
+    baseBackground: Color,
+    modifier: Modifier = Modifier,
+) {
+    if (!gradientSpec.showsBackdrop) return
+    val rawStops = gradientSpec.stops
+    val tintedStops = rawStops.mapIndexed { index, stop ->
+        val strength = if (isDark) {
+            when (index) {
+                0 -> 0.28f
+                1 -> 0.22f
+                else -> 0.26f
+            }
+        } else {
+            when (index) {
+                0 -> 0.16f
+                1 -> 0.12f
+                else -> 0.15f
+            }
+        }
+        lerp(baseBackground, stop, strength)
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val brush = when (gradientSpec.direction) {
+                GradientDirection.VERTICAL -> Brush.verticalGradient(tintedStops)
+                GradientDirection.HORIZONTAL -> Brush.horizontalGradient(tintedStops)
+                GradientDirection.DIAGONAL -> Brush.linearGradient(
+                    colors = tintedStops,
+                    start = Offset.Zero,
+                    end = Offset(w, h),
+                )
+                GradientDirection.RADIAL -> Brush.radialGradient(
+                    colors = tintedStops,
+                    center = Offset(w * 0.24f, h * 0.18f),
+                    radius = maxOf(w, h) * 0.95f,
+                )
+            }
+            drawRect(brush = brush, size = size)
+        }
+
+        // GPU-blurred atmospheric accent blooms for water-glass refraction depth
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .blur(32.dp, BlurredEdgeTreatment.Rectangle),
+        ) {
+            val w = size.width
+            val h = size.height
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        rawStops.first().copy(alpha = if (isDark) 0.22f else 0.15f),
+                        Color.Transparent,
+                    ),
+                    center = Offset(w * 0.12f, h * 0.10f),
+                    radius = maxOf(w, h) * 0.52f,
+                ),
+                size = size,
+            )
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        rawStops.last().copy(alpha = if (isDark) 0.20f else 0.14f),
+                        Color.Transparent,
+                    ),
+                    center = Offset(w * 0.88f, h * 0.85f),
+                    radius = maxOf(w, h) * 0.56f,
+                ),
+                size = size,
+            )
+        }
+    }
+}
+
 /**
- * Ambient water-light caustic backdrop rendered behind all screens when Liquid Glass (iOS 26)
- * is active, giving translucent glass panes real optical depth in both Light and Dark mode.
+ * Ambient water-light caustic backdrop rendered behind screens when Liquid Glass or
+ * Frosted Glass Widgets are active, providing optical color & luminance behind translucent cards.
  */
 @Composable
 fun LiquidGlassBackdrop(
     isDark: Boolean,
     accentColor: Color,
     modifier: Modifier = Modifier,
+    subtleMode: Boolean = false,
 ) {
-    Canvas(modifier = modifier.fillMaxSize()) {
-        val w = size.width
-        val h = size.height
+    val bloomScale = if (subtleMode) 0.72f else 1.0f
 
+    Box(modifier = modifier.fillMaxSize()) {
         // Base atmospheric water gradient
-        val baseColors = if (isDark) {
-            listOf(
-                Color(0xFF040914),
-                lerp(Color(0xFF081427), accentColor, 0.14f),
-                Color(0xFF060C1A),
-            )
-        } else {
-            listOf(
-                Color(0xFFE7F2FD),
-                lerp(Color(0xFFF3F8FF), accentColor, 0.06f),
-                Color(0xFFE2EEFA),
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val baseColors = if (isDark) {
+                listOf(
+                    Color(0xFF040914),
+                    lerp(Color(0xFF091529), accentColor, 0.14f * bloomScale),
+                    Color(0xFF060C1A),
+                )
+            } else {
+                listOf(
+                    Color(0xFFE7F2FD),
+                    lerp(Color(0xFFF4F8FE), accentColor, 0.06f * bloomScale),
+                    Color(0xFFE4EFFA),
+                )
+            }
+            drawRect(
+                brush = Brush.verticalGradient(colors = baseColors),
+                size = size,
             )
         }
-        drawRect(
-            brush = Brush.verticalGradient(colors = baseColors),
-            size = size,
-        )
 
-        // Upper-left luminous water caustic pool
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = if (isDark) {
-                    listOf(
-                        Color(0xFF38BDF8).copy(alpha = 0.24f),
-                        accentColor.copy(alpha = 0.10f),
-                        Color.Transparent,
-                    )
-                } else {
-                    listOf(
-                        Color(0xFF7DD3FC).copy(alpha = 0.34f),
-                        Color(0xFFBAE6FD).copy(alpha = 0.16f),
-                        Color.Transparent,
-                    )
-                },
-                center = Offset(w * 0.15f, h * 0.10f),
-                radius = w.coerceAtLeast(h) * 0.62f,
-            ),
-            size = size,
-        )
+        // GPU-blurred caustic light pools that softly refract through frosted cards above
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .blur(30.dp, BlurredEdgeTreatment.Rectangle),
+        ) {
+            val w = size.width
+            val h = size.height
 
-        // Mid-right accent refraction orb
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = if (isDark) {
-                    listOf(
-                        accentColor.copy(alpha = 0.22f),
-                        Color(0xFF1D4ED8).copy(alpha = 0.08f),
-                        Color.Transparent,
-                    )
-                } else {
-                    listOf(
-                        accentColor.copy(alpha = 0.17f),
-                        Color(0xFFE0F2FE).copy(alpha = 0.22f),
-                        Color.Transparent,
-                    )
-                },
-                center = Offset(w * 0.88f, h * 0.42f),
-                radius = w.coerceAtLeast(h) * 0.56f,
-            ),
-            size = size,
-        )
+            // Upper-left luminous glacier caustic pool
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = if (isDark) {
+                        listOf(
+                            Color(0xFF38BDF8).copy(alpha = 0.26f * bloomScale),
+                            accentColor.copy(alpha = 0.12f * bloomScale),
+                            Color.Transparent,
+                        )
+                    } else {
+                        listOf(
+                            Color(0xFF7DD3FC).copy(alpha = 0.38f * bloomScale),
+                            Color(0xFFBAE6FD).copy(alpha = 0.20f * bloomScale),
+                            Color.Transparent,
+                        )
+                    },
+                    center = Offset(w * 0.15f, h * 0.10f),
+                    radius = w.coerceAtLeast(h) * 0.62f,
+                ),
+                size = size,
+            )
 
-        // Lower-left soft glacier/aqua bloom for the floating glass dock
-        drawRect(
-            brush = Brush.radialGradient(
-                colors = if (isDark) {
-                    listOf(
-                        Color(0xFF22D3EE).copy(alpha = 0.16f),
-                        Color(0xFF6366F1).copy(alpha = 0.08f),
-                        Color.Transparent,
-                    )
-                } else {
-                    listOf(
-                        Color(0xFFFFFFFF).copy(alpha = 0.62f),
-                        Color(0xFF67E8F9).copy(alpha = 0.16f),
-                        Color.Transparent,
-                    )
-                },
-                center = Offset(w * 0.28f, h * 0.88f),
-                radius = w.coerceAtLeast(h) * 0.58f,
-            ),
-            size = size,
-        )
+            // Mid-right accent refraction orb
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = if (isDark) {
+                        listOf(
+                            accentColor.copy(alpha = 0.24f * bloomScale),
+                            Color(0xFF1D4ED8).copy(alpha = 0.10f * bloomScale),
+                            Color.Transparent,
+                        )
+                    } else {
+                        listOf(
+                            accentColor.copy(alpha = 0.19f * bloomScale),
+                            Color(0xFFE0F2FE).copy(alpha = 0.24f * bloomScale),
+                            Color.Transparent,
+                        )
+                    },
+                    center = Offset(w * 0.88f, h * 0.40f),
+                    radius = w.coerceAtLeast(h) * 0.56f,
+                ),
+                size = size,
+            )
+
+            // Lower-left soft aqua bloom behind lower cards & floating dock
+            drawRect(
+                brush = Brush.radialGradient(
+                    colors = if (isDark) {
+                        listOf(
+                            Color(0xFF22D3EE).copy(alpha = 0.18f * bloomScale),
+                            Color(0xFF6366F1).copy(alpha = 0.10f * bloomScale),
+                            Color.Transparent,
+                        )
+                    } else {
+                        listOf(
+                            Color(0xFFFFFFFF).copy(alpha = 0.64f * bloomScale),
+                            Color(0xFF67E8F9).copy(alpha = 0.20f * bloomScale),
+                            Color.Transparent,
+                        )
+                    },
+                    center = Offset(w * 0.28f, h * 0.86f),
+                    radius = w.coerceAtLeast(h) * 0.58f,
+                ),
+                size = size,
+            )
+        }
     }
 }
 
 /**
- * Reusable refractive iOS Liquid Glass container with translucent frost fill,
- * soft top-edge internal sheen, and diagonal specular highlight rim.
+ * Multi-layer iOS-inspired Water Glass container with:
+ * 1. GPU-blurred caustic light dispersion underlay (RenderEffect blur on API 31+)
+ * 2. Translucent frosted ice/obsidian diffusion veil
+ * 3. Top water-meniscus specular reflection + bottom caustic bounce
+ * 4. Diagonal beveled specular highlight rim
+ * 5. Razor-sharp unblurred foreground content
  */
 @Composable
 fun LiquidGlassContainer(
@@ -397,54 +596,61 @@ fun LiquidGlassContainer(
     tintColor: Color? = null,
     highlighted: Boolean = false,
     elevationShadow: Dp = 0.dp,
+    blurRadius: Dp = LocalGlassSpec.current.blurRadiusDp,
+    intensity: Float = LocalGlassSpec.current.clampedIntensity,
     content: @Composable () -> Unit,
 ) {
     val primary = MaterialTheme.colorScheme.primary
+    val tertiary = MaterialTheme.colorScheme.tertiary
+    val activeTint = tintColor ?: primary
+    val safeBlur = blurRadius.coerceIn(0.dp, 32.dp)
+    val frostStrength = (0.85f + 0.15f * intensity).coerceIn(0.75f, 1.15f)
+
     val topFill = when {
         tintColor != null -> lerp(
-            if (isDark) Color(0xFF1B2B44) else Color.White,
+            if (isDark) Color(0xFF17273F) else Color.White,
             tintColor,
-            if (isDark) 0.30f else 0.22f,
-        ).copy(alpha = if (isDark) 0.58f else 0.72f)
+            if (isDark) 0.28f else 0.20f,
+        ).copy(alpha = ((if (isDark) 0.54f else 0.68f) * frostStrength).coerceIn(0.35f, 0.88f))
         highlighted -> lerp(
-            if (isDark) Color(0xFF1C2D4A) else Color.White,
+            if (isDark) Color(0xFF1A2D49) else Color.White,
             primary,
-            if (isDark) 0.24f else 0.14f,
-        ).copy(alpha = if (isDark) 0.62f else 0.76f)
-        isDark -> Color(0xFF1A2840).copy(alpha = 0.56f)
-        else -> Color.White.copy(alpha = 0.72f)
+            if (isDark) 0.22f else 0.13f,
+        ).copy(alpha = ((if (isDark) 0.58f else 0.72f) * frostStrength).coerceIn(0.38f, 0.90f))
+        isDark -> Color(0xFF15243A).copy(alpha = (0.52f * frostStrength).coerceIn(0.34f, 0.84f))
+        else -> Color.White.copy(alpha = (0.68f * frostStrength).coerceIn(0.45f, 0.86f))
     }
     val bottomFill = when {
         tintColor != null -> lerp(
-            if (isDark) Color(0xFF0E1728) else Color(0xFFF0F7FF),
+            if (isDark) Color(0xFF0C1526) else Color(0xFFF0F7FF),
             tintColor,
-            if (isDark) 0.20f else 0.14f,
-        ).copy(alpha = if (isDark) 0.42f else 0.48f)
+            if (isDark) 0.18f else 0.12f,
+        ).copy(alpha = ((if (isDark) 0.40f else 0.46f) * frostStrength).coerceIn(0.26f, 0.76f))
         highlighted -> lerp(
-            if (isDark) Color(0xFF101C32) else Color(0xFFEFF6FF),
+            if (isDark) Color(0xFF0E1A2E) else Color(0xFFEFF6FF),
             primary,
-            if (isDark) 0.15f else 0.08f,
-        ).copy(alpha = if (isDark) 0.46f else 0.54f)
-        isDark -> Color(0xFF0D1627).copy(alpha = 0.38f)
-        else -> Color(0xFFF2F8FF).copy(alpha = 0.46f)
+            if (isDark) 0.14f else 0.08f,
+        ).copy(alpha = ((if (isDark) 0.44f else 0.52f) * frostStrength).coerceIn(0.28f, 0.78f))
+        isDark -> Color(0xFF0B1424).copy(alpha = (0.38f * frostStrength).coerceIn(0.24f, 0.72f))
+        else -> Color(0xFFF1F7FE).copy(alpha = (0.46f * frostStrength).coerceIn(0.30f, 0.74f))
     }
 
     val specularRimBrush = if (isDark) {
         Brush.linearGradient(
             colors = listOf(
-                Color.White.copy(alpha = if (highlighted) 0.48f else 0.34f),
-                if (highlighted) primary.copy(alpha = 0.45f) else Color(0xFF7DD3FC).copy(alpha = 0.20f),
+                Color.White.copy(alpha = if (highlighted) 0.52f else 0.36f),
+                if (highlighted) activeTint.copy(alpha = 0.48f) else Color(0xFF7DD3FC).copy(alpha = 0.24f),
                 Color.White.copy(alpha = 0.08f),
-                Color(0xFF38BDF8).copy(alpha = 0.18f),
+                Color(0xFF38BDF8).copy(alpha = 0.22f),
             ),
         )
     } else {
         Brush.linearGradient(
             colors = listOf(
                 Color.White.copy(alpha = 0.96f),
-                if (highlighted) primary.copy(alpha = 0.42f) else Color(0xFF7DD3FC).copy(alpha = 0.42f),
-                Color.White.copy(alpha = 0.42f),
-                Color.White.copy(alpha = 0.85f),
+                if (highlighted) activeTint.copy(alpha = 0.42f) else Color(0xFF7DD3FC).copy(alpha = 0.44f),
+                Color.White.copy(alpha = 0.46f),
+                Color.White.copy(alpha = 0.88f),
             ),
         )
     }
@@ -463,25 +669,208 @@ fun LiquidGlassContainer(
     Box(
         modifier = modifier
             .then(shadowModifier)
-            .clip(shape)
-            .background(Brush.verticalGradient(listOf(topFill, bottomFill)))
-            .drawBehind {
-                // Subtle upper water-meniscus reflection gleam
-                drawRect(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = if (isDark) 0.09f else 0.42f),
-                            Color.Transparent,
-                        ),
-                        startY = 0f,
-                        endY = size.height * 0.38f,
-                    ),
+            .clip(shape),
+    ) {
+        // Layer 1: GPU-blurred caustic dispersion underlay (isolated so foreground text stays crisp)
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .then(
+                    if (safeBlur > 0.dp) {
+                        Modifier.blur(safeBlur, BlurredEdgeTreatment.Rectangle)
+                    } else {
+                        Modifier
+                    }
                 )
-            }
-            .border(
-                width = if (highlighted) 1.35.dp else 1.1.dp,
-                brush = specularRimBrush,
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                if (isDark) Color.White.copy(alpha = 0.11f * intensity) else Color.White.copy(alpha = 0.58f),
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.14f, size.height * 0.12f),
+                            radius = size.maxDimension * 0.62f,
+                        ),
+                    )
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                activeTint.copy(alpha = (if (isDark) 0.24f else 0.15f) * intensity.coerceAtMost(1.25f)),
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.86f, size.height * 0.78f),
+                            radius = size.maxDimension * 0.65f,
+                        ),
+                    )
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                tertiary.copy(alpha = (if (isDark) 0.14f else 0.10f) * intensity.coerceAtMost(1.25f)),
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.45f, size.height * 0.95f),
+                            radius = size.maxDimension * 0.52f,
+                        ),
+                    )
+                },
+        )
+
+        // Layer 2 & 3: Translucent frost diffusion veil + top meniscus reflection + specular rim
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .background(Brush.verticalGradient(listOf(topFill, bottomFill)))
+                .drawBehind {
+                    // Subtle diagonal crystal sheen
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = if (isDark) 0.06f else 0.24f),
+                                Color.Transparent,
+                                Color.White.copy(alpha = if (isDark) 0.04f else 0.14f),
+                            ),
+                        ),
+                    )
+                    // Top water-meniscus reflection arc
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = if (isDark) 0.11f else 0.46f),
+                                Color.Transparent,
+                            ),
+                            startY = 0f,
+                            endY = size.height * 0.34f,
+                        ),
+                    )
+                    // Bottom subtle caustic bounce
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                activeTint.copy(alpha = if (isDark) 0.07f else 0.05f),
+                            ),
+                            startY = size.height * 0.72f,
+                            endY = size.height,
+                        ),
+                    )
+                }
+                .border(
+                    width = if (highlighted) 1.4.dp else 1.15.dp,
+                    brush = specularRimBrush,
+                    shape = shape,
+                ),
+        )
+
+        // Layer 4: Unblurred, crisp foreground content
+        content()
+    }
+}
+
+/**
+ * Compact frosted translucent inner tile for nested dashboard widgets (KPIs, reply rows,
+ * status tiles, credit counters). Automatically falls back cleanly when glass is off.
+ */
+@Composable
+fun FrostedGlassTile(
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    tintColor: Color? = null,
+    highlighted: Boolean = false,
+    onClick: (() -> Unit)? = null,
+    content: @Composable () -> Unit,
+) {
+    val glassSpec = LocalGlassSpec.current
+    val tokens = LocalDesignTokens.current
+    val isDark = LocalIsDarkTheme.current
+
+    if (!glassSpec.enabled && !tokens.isLiquidGlass) {
+        val fallbackColor = when {
+            tintColor != null -> tintColor.copy(alpha = if (isDark) 0.16f else 0.11f)
+            highlighted -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+            else -> MaterialTheme.colorScheme.surfaceContainer
+        }
+        val fallbackBorder = when {
+            highlighted -> BorderStroke(1.dp, (tintColor ?: MaterialTheme.colorScheme.primary).copy(alpha = 0.38f))
+            tokens.cardBorderWidth > 0.dp -> BorderStroke(tokens.cardBorderWidth, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            else -> null
+        }
+        if (onClick != null) {
+            Surface(
+                onClick = onClick,
                 shape = shape,
+                color = fallbackColor,
+                border = fallbackBorder,
+                modifier = modifier,
+            ) {
+                content()
+            }
+        } else {
+            Surface(
+                shape = shape,
+                color = fallbackColor,
+                border = fallbackBorder,
+                modifier = modifier,
+            ) {
+                content()
+            }
+        }
+        return
+    }
+
+    val topTint = when {
+        tintColor != null -> lerp(
+            if (isDark) Color(0xFF1A2942) else Color.White,
+            tintColor,
+            if (isDark) 0.28f else 0.18f,
+        ).copy(alpha = if (isDark) 0.50f else 0.72f)
+        highlighted -> lerp(
+            if (isDark) Color(0xFF1A2C48) else Color.White,
+            MaterialTheme.colorScheme.primary,
+            if (isDark) 0.22f else 0.14f,
+        ).copy(alpha = if (isDark) 0.54f else 0.76f)
+        isDark -> Color(0xFF1A2840).copy(alpha = 0.44f)
+        else -> Color.White.copy(alpha = 0.66f)
+    }
+    val bottomTint = when {
+        tintColor != null -> lerp(
+            if (isDark) Color(0xFF0E182B) else Color(0xFFF3F8FF),
+            tintColor,
+            if (isDark) 0.18f else 0.10f,
+        ).copy(alpha = if (isDark) 0.36f else 0.48f)
+        isDark -> Color(0xFF101B2F).copy(alpha = 0.34f)
+        else -> Color(0xFFEEF6FF).copy(alpha = 0.44f)
+    }
+    val rimColor = tintColor ?: if (highlighted) MaterialTheme.colorScheme.primary else Color(0xFF7DD3FC)
+    val rimBrush = if (isDark) {
+        Brush.linearGradient(
+            listOf(
+                Color.White.copy(alpha = if (highlighted) 0.40f else 0.26f),
+                rimColor.copy(alpha = if (highlighted || tintColor != null) 0.42f else 0.18f),
+                Color.White.copy(alpha = 0.08f),
+            )
+        )
+    } else {
+        Brush.linearGradient(
+            listOf(
+                Color.White.copy(alpha = 0.94f),
+                rimColor.copy(alpha = if (highlighted || tintColor != null) 0.36f else 0.28f),
+                Color.White.copy(alpha = 0.72f),
+            )
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(topTint, bottomTint)))
+            .border(width = if (highlighted) 1.15.dp else 0.85.dp, brush = rimBrush, shape = shape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(onClick = onClick)
+                } else {
+                    Modifier
+                }
             ),
     ) {
         content()
@@ -490,8 +879,8 @@ fun LiquidGlassContainer(
 
 /**
  * Style-aware native container that automatically switches between:
+ * - iOS 26 Liquid / Water Glass translucent blurred frosted panes
  * - Material 3 borderless tonal containers
- * - iOS 26 Liquid Glass translucent specular water-glass panes
  * - Cupertino quiet grouped surfaces with 0.5dp hairlines
  * - Linear precision stepped layers
  * - Nothing high-contrast structural frames
@@ -507,15 +896,26 @@ fun RelayCard(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
+    val glassSpec = LocalGlassSpec.current
+    val gradientSpec = LocalGradientSpec.current
+    val isDark = LocalIsDarkTheme.current
     val padding = contentPadding ?: PaddingValues(tokens.cardPadding)
 
-    if (tokens.isLiquidGlass) {
+    if (tokens.isLiquidGlass || glassSpec.enabled) {
+        val gradientTint = if (containerColor == null && gradientSpec.isActive) {
+            gradientSpec.stops.firstOrNull()
+        } else {
+            containerColor
+        }
         LiquidGlassContainer(
             shape = tokens.cardShape,
             modifier = modifier.fillMaxWidth(),
-            tintColor = containerColor,
+            isDark = isDark,
+            tintColor = gradientTint,
             highlighted = highlighted,
-            elevationShadow = if (LocalIsDarkTheme.current) 6.dp else 8.dp,
+            elevationShadow = if (isDark) 8.dp else 10.dp,
+            blurRadius = glassSpec.blurRadiusDp,
+            intensity = glassSpec.clampedIntensity,
         ) {
             Column(
                 modifier = Modifier
@@ -528,12 +928,22 @@ fun RelayCard(
         return
     }
 
-    val resolvedColor = containerColor ?: when {
-        highlighted -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+    val baseResolvedColor = containerColor ?: when {
+        highlighted -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.52f)
         tokens.useTonalCards -> MaterialTheme.colorScheme.surfaceContainerLow
         else -> MaterialTheme.colorScheme.surface
     }
+    val resolvedColor = if (gradientSpec.showsBackdrop) {
+        baseResolvedColor.copy(alpha = if (isDark) 0.82f else 0.88f)
+    } else {
+        baseResolvedColor
+    }
     val resolvedBorder = when {
+        gradientSpec.showsBackdrop ->
+            BorderStroke(
+                width = if (highlighted) 1.35.dp else tokens.cardBorderWidth.coerceAtLeast(0.85.dp),
+                brush = gradientSpec.toRimBrush(isDark),
+            )
         highlighted && tokens.cardBorderWidth > 0.dp ->
             BorderStroke(tokens.cardBorderWidth, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
         tokens.cardBorderWidth > 0.dp ->
@@ -562,6 +972,7 @@ fun RelaySectionLabel(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val tokens = LocalDesignTokens.current
+    val glassSpec = LocalGlassSpec.current
     val displayTitle = if (tokens.uppercaseSectionLabels) title.uppercase() else title
     val baseStyle = when {
         tokens.monoSectionLabels -> MaterialTheme.typography.labelSmall.copy(
@@ -588,7 +999,7 @@ fun RelaySectionLabel(
         Text(
             text = displayTitle,
             style = baseStyle,
-            color = if (tokens.style == UiStyle.MATERIAL_EXPRESSIVE || tokens.isLiquidGlass) {
+            color = if (tokens.style == UiStyle.MATERIAL_EXPRESSIVE || tokens.isLiquidGlass || glassSpec.enabled) {
                 MaterialTheme.colorScheme.primary
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -606,20 +1017,37 @@ fun RelayPrimaryButton(
     content: @Composable () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
+    val gradientSpec = LocalGradientSpec.current
+    val useGrad = gradientSpec.usesButtonGradient && enabled
+    val avgLuminance = if (useGrad) {
+        gradientSpec.stops.map { it.luminance() }.average()
+    } else 0.0
+    val gradContentColor = if (avgLuminance > 0.56) Color(0xFF0F172A) else Color.White
+
     Button(
         onClick = onClick,
         enabled = enabled,
         shape = tokens.buttonShape,
         colors = ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
+            containerColor = if (useGrad) Color.Transparent else MaterialTheme.colorScheme.primary,
+            contentColor = if (useGrad) gradContentColor else MaterialTheme.colorScheme.onPrimary,
         ),
-        border = if (tokens.isLiquidGlass) {
+        border = if (tokens.isLiquidGlass || LocalGlassSpec.current.enabled) {
             BorderStroke(1.dp, Color.White.copy(alpha = if (LocalIsDarkTheme.current) 0.28f else 0.55f))
         } else {
             null
         },
-        modifier = modifier.heightIn(min = 48.dp),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .then(
+                if (useGrad) {
+                    Modifier
+                        .clip(tokens.buttonShape)
+                        .background(gradientSpec.toBrush())
+                } else {
+                    Modifier
+                }
+            ),
     ) {
         content()
     }
@@ -633,12 +1061,30 @@ fun RelayTonalButton(
     content: @Composable () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
+    val glassSpec = LocalGlassSpec.current
+    val isDark = LocalIsDarkTheme.current
+    val useFrosted = tokens.isLiquidGlass || glassSpec.enabled
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
         shape = tokens.buttonShape,
-        border = if (tokens.isLiquidGlass) {
-            BorderStroke(1.dp, Color.White.copy(alpha = if (LocalIsDarkTheme.current) 0.22f else 0.72f))
+        colors = if (useFrosted) {
+            ButtonDefaults.filledTonalButtonColors(
+                containerColor = if (isDark) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)
+                } else {
+                    Color.White.copy(alpha = 0.70f)
+                },
+                contentColor = MaterialTheme.colorScheme.primary,
+            )
+        } else {
+            ButtonDefaults.filledTonalButtonColors()
+        },
+        border = if (useFrosted) {
+            BorderStroke(
+                width = 0.9.dp,
+                color = if (isDark) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.88f),
+            )
         } else {
             null
         },

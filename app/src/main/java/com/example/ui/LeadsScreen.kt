@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Check
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TravelExplore
+import androidx.compose.material.icons.filled.ViewWeek
 import androidx.compose.material.icons.filled.WorkOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -69,6 +71,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -87,11 +90,13 @@ import com.example.data.CampaignFormState
 import com.example.data.EmailDiscoverySource
 import com.example.data.JobLead
 import com.example.data.JobSourcePlatform
+import com.example.data.KanbanStage
 import com.example.data.LeadStatus
 import com.example.data.OutreachQueueState
 import com.example.data.ResumeRecord
 import com.example.data.SortOption
 import com.example.engine.ApifyNormalizer
+import com.example.engine.SalaryAnalyticsEngine
 import com.example.security.NetworkSecurityValidator
 import com.example.ui.theme.LocalDesignTokens
 import com.example.ui.theme.MonoFontFamily
@@ -128,13 +133,25 @@ fun LeadsScreen(
     onUpdateCompanyName: (String, String) -> Unit,
     onSkipLead: (String) -> Unit,
     onToggleManualApplied: (JobLead) -> Unit,
+    onMoveLeadStage: (JobLead, KanbanStage, String?) -> Unit,
+    onUpdateLeadStageNotes: (String, String) -> Unit,
     onDraftTailoredEmail: (JobLead, (String, String) -> Unit) -> Unit,
+    onOpenCoverLetterStudio: (JobLead) -> Unit = {},
     onSendLeadEmail: (JobLead, String, String, String, Boolean, (Boolean) -> Unit) -> Unit,
+    onNotifyMessage: (Boolean, String) -> Unit = { _, _ -> },
+    requestedSection: Int? = null,
+    sectionRequestVersion: Int = 0,
+    onJumpToScraper: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val tokens = LocalDesignTokens.current
-    // 0 = Auto-Send Mails, 1 = Phone Numbers, 2 = Links & Forms, 3 = All
+    // 0 = Auto-Send Mails, 1 = Phone Numbers, 2 = Links & Forms, 3 = All, 4 = Kanban Board, 5 = Salary Chart
     var selectedSection by remember { mutableIntStateOf(0) }
+    LaunchedEffect(sectionRequestVersion) {
+        if (sectionRequestVersion > 0 && requestedSection != null) {
+            selectedSection = requestedSection
+        }
+    }
     var searchQuery by remember { mutableStateOf("") }
     var sortOption by remember { mutableStateOf(SortOption.TOP_MATCH) }
     var experienceFilter by remember { mutableStateOf(ExperienceBandFilter.ALL) }
@@ -154,6 +171,9 @@ fun LeadsScreen(
     }
     val linkLeads = remember(leads) {
         leads.filter { it.bestExternalLink.isNotBlank() }
+    }
+    val salaryLeadsCount = remember(leads) {
+        leads.count { SalaryAnalyticsEngine.parseOfferedSalary(it) != null }
     }
 
     val visibleLeads = remember(
@@ -229,6 +249,8 @@ fun LeadsScreen(
         ) {
             val sectionTabs = listOf(
                 Triple("Auto-Send Mails (${readyLeads.size})", Icons.Default.Email, 0),
+                Triple("Kanban (${leads.size})", Icons.Default.ViewWeek, 4),
+                Triple("Salaries ($salaryLeadsCount)", Icons.Default.BarChart, 5),
                 Triple("Phone Numbers (${phoneLeads.size})", Icons.Default.Phone, 1),
                 Triple("Links & Forms (${linkLeads.size})", Icons.Default.Link, 2),
                 Triple("All (${leads.size})", Icons.Default.WorkOutline, 3),
@@ -377,75 +399,98 @@ fun LeadsScreen(
             }
         }
 
-        // Scrollable Section Body
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            // Section 0 Header: Auto-Send Mails Queue Controller
-            if (selectedSection == 0) {
-                item(key = "auto_send_queue_header") {
-                    AutoSendQueueBannerCard(
-                        queueState = queueState,
-                        readyCount = readyLeads.size,
-                        cooldownMinutes = cooldownMinutes,
-                        onTogglePauseResume = onToggleQueuePause,
-                    )
+        // Kanban Board vs Salary Analytics vs List Body
+        if (selectedSection == 4) {
+            LeadsKanbanBoard(
+                leads = visibleLeads,
+                allWorkspaceLeads = leads,
+                onInspectLead = { inspectingLead = it },
+                onMoveStage = onMoveLeadStage,
+                onSaveNotes = onUpdateLeadStageNotes,
+                onSendNow = { sendingLead = it },
+                onOpenCoverLetterStudio = onOpenCoverLetterStudio,
+                onOpenUrl = ::openSafeUrl,
+                onDialPhone = ::dialPhoneNumber,
+                onNotifyMessage = onNotifyMessage,
+            )
+        } else if (selectedSection == 5) {
+            SalaryAnalyticsPanel(
+                leads = visibleLeads,
+                onInspectLead = { inspectingLead = it },
+                onJumpToScraper = onJumpToScraper,
+            )
+        } else {
+            // Scrollable Section Body
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                // Section 0 Header: Auto-Send Mails Queue Controller
+                if (selectedSection == 0) {
+                    item(key = "auto_send_queue_header") {
+                        AutoSendQueueBannerCard(
+                            queueState = queueState,
+                            readyCount = readyLeads.size,
+                            cooldownMinutes = cooldownMinutes,
+                            onTogglePauseResume = onToggleQueuePause,
+                        )
+                    }
                 }
-            }
 
-            // Section 2 Header: Direct Naukri & Indeed Job Links + One-Tap Scrape Card
-            if (selectedSection == 2) {
-                item(key = "naukri_indeed_direct_links") {
-                    NaukriIndeedLinksCard(
-                        form = campaignForm,
-                        activeSort = sortOption,
-                        isBusy = isBusy,
-                        onOpenUrl = ::openSafeUrl,
-                        onCopyUrl = ::copyToClipboard,
-                        onScrapeBoard = onLaunchBoardScrape,
-                    )
+                // Section 2 Header: Direct Naukri & Indeed Job Links + One-Tap Scrape Card
+                if (selectedSection == 2) {
+                    item(key = "naukri_indeed_direct_links") {
+                        NaukriIndeedLinksCard(
+                            form = campaignForm,
+                            activeSort = sortOption,
+                            isBusy = isBusy,
+                            onOpenUrl = ::openSafeUrl,
+                            onCopyUrl = ::copyToClipboard,
+                            onScrapeBoard = onLaunchBoardScrape,
+                        )
+                    }
                 }
-            }
 
-            if (visibleLeads.isEmpty()) {
-                item(key = "empty_section_state") {
-                    EmptyStateCard(
-                        icon = when (selectedSection) {
-                            0 -> Icons.Default.Email
-                            1 -> Icons.Default.Phone
-                            2 -> Icons.Default.Link
-                            else -> Icons.Default.WorkOutline
-                        },
-                        title = when (selectedSection) {
-                            0 -> "No leads ready to auto-send yet"
-                            1 -> "No recruiter phone numbers scraped yet"
-                            2 -> "No external forms, forums, or career links yet"
-                            else -> "No scraped leads match these filters"
-                        },
-                        subtitle = when (selectedSection) {
-                            0 -> "Launch a Naukri, Indeed, or LinkedIn campaign to collect recruiter emails and start auto-sending."
-                            1 -> "Phone and WhatsApp numbers found inside job posts & descriptions appear here automatically for 1-tap calling."
-                            2 -> "Use the live Naukri & Indeed links above or scrape jobs to gather Google Forms, forums, and company career links."
-                            else -> "Adjust your Job Profile, Experience, or Board filters, or run a fresh scrape."
-                        },
-                    )
-                }
-            } else {
-                items(visibleLeads, key = { it.id.ifBlank { "${it.jobTitle}_${it.companyName}_${it.contactPhone}" } }) { lead ->
-                    LeadCard(
-                        lead = lead,
-                        sectionIndex = selectedSection,
-                        onInspect = { inspectingLead = lead },
-                        onSendNow = { sendingLead = lead },
-                        onSkip = { onSkipLead(lead.id) },
-                        onDialPhone = { phone -> dialPhoneNumber(phone) },
-                        onCopyText = { label, value -> copyToClipboard(label, value) },
-                        onOpenExternalUrl = { url -> openSafeUrl(url) },
-                        onToggleManualApplied = { onToggleManualApplied(lead) },
-                        onSaveInlineCompany = { comp -> onUpdateCompanyName(lead.id, comp) },
-                    )
+                if (visibleLeads.isEmpty()) {
+                    item(key = "empty_section_state") {
+                        EmptyStateCard(
+                            icon = when (selectedSection) {
+                                0 -> Icons.Default.Email
+                                1 -> Icons.Default.Phone
+                                2 -> Icons.Default.Link
+                                else -> Icons.Default.WorkOutline
+                            },
+                            title = when (selectedSection) {
+                                0 -> "No leads ready to auto-send yet"
+                                1 -> "No recruiter phone numbers scraped yet"
+                                2 -> "No external forms, forums, or career links yet"
+                                else -> "No scraped leads match these filters"
+                            },
+                            subtitle = when (selectedSection) {
+                                0 -> "Launch a Naukri, Indeed, or LinkedIn campaign to collect recruiter emails and start auto-sending."
+                                1 -> "Phone and WhatsApp numbers found inside job posts & descriptions appear here automatically for 1-tap calling."
+                                2 -> "Use the live Naukri & Indeed links above or scrape jobs to gather Google Forms, forums, and company career links."
+                                else -> "Adjust your Job Profile, Experience, or Board filters, or run a fresh scrape."
+                            },
+                        )
+                    }
+                } else {
+                    items(visibleLeads, key = { it.id.ifBlank { "${it.jobTitle}_${it.companyName}_${it.contactPhone}" } }) { lead ->
+                        LeadCard(
+                            lead = lead,
+                            sectionIndex = selectedSection,
+                            onInspect = { inspectingLead = lead },
+                            onSendNow = { sendingLead = lead },
+                            onOpenCoverLetter = { onOpenCoverLetterStudio(lead) },
+                            onSkip = { onSkipLead(lead.id) },
+                            onDialPhone = { phone -> dialPhoneNumber(phone) },
+                            onCopyText = { label, value -> copyToClipboard(label, value) },
+                            onOpenExternalUrl = { url -> openSafeUrl(url) },
+                            onToggleManualApplied = { onToggleManualApplied(lead) },
+                            onSaveInlineCompany = { comp -> onUpdateCompanyName(lead.id, comp) },
+                        )
+                    }
                 }
             }
         }
@@ -481,15 +526,23 @@ fun LeadsScreen(
     }
 
     // Job Detail Preview Bottom Sheet
-    inspectingLead?.let { lead ->
+    inspectingLead?.let { activeLead ->
+        val liveLead = leads.firstOrNull { it.id == activeLead.id } ?: activeLead
         ModalBottomSheet(onDismissRequest = { inspectingLead = null }) {
             LeadDetailSheetContent(
-                lead = lead,
+                lead = liveLead,
                 onOpenUrl = ::openSafeUrl,
                 onDialPhone = ::dialPhoneNumber,
+                onMoveStage = { targetStage ->
+                    onMoveLeadStage(liveLead, targetStage, null)
+                },
+                onOpenCoverLetter = {
+                    inspectingLead = null
+                    onOpenCoverLetterStudio(liveLead)
+                },
                 onPrepareSend = {
                     inspectingLead = null
-                    sendingLead = lead
+                    sendingLead = liveLead
                 },
             )
         }
@@ -503,6 +556,10 @@ fun LeadsScreen(
             isAiBusy = isAiBusy,
             onDismiss = { sendingLead = null },
             onDraftWithAi = { callback -> onDraftTailoredEmail(lead, callback) },
+            onOpenFullStudio = {
+                sendingLead = null
+                onOpenCoverLetterStudio(lead)
+            },
             onSend = { to, subject, body, attach ->
                 onSendLeadEmail(lead, to, subject, body, attach) { ok ->
                     if (ok) sendingLead = null
@@ -745,6 +802,7 @@ private fun LeadCard(
     sectionIndex: Int,
     onInspect: () -> Unit,
     onSendNow: () -> Unit,
+    onOpenCoverLetter: () -> Unit,
     onSkip: () -> Unit,
     onDialPhone: (String) -> Unit,
     onCopyText: (String, String) -> Unit,
@@ -810,9 +868,10 @@ private fun LeadCard(
                 }
                 val statusColor = when (lead.statusEnum) {
                     LeadStatus.READY -> MaterialTheme.colorScheme.primary
-                    LeadStatus.SENT, LeadStatus.REPLIED, LeadStatus.APPLIED_MANUAL -> SemanticSuccess
+                    LeadStatus.SENT, LeadStatus.REPLIED, LeadStatus.APPLIED_MANUAL, LeadStatus.OFFER -> SemanticSuccess
                     LeadStatus.CAREER_PAGE -> SemanticInfo
-                    LeadStatus.BOUNCED -> SemanticDanger
+                    LeadStatus.INTERVIEWING -> SemanticWarning
+                    LeadStatus.BOUNCED, LeadStatus.REJECTED -> SemanticDanger
                     else -> SemanticWarning
                 }
                 BadgePill(
@@ -820,6 +879,16 @@ private fun LeadCard(
                     containerColor = statusColor.copy(alpha = 0.14f),
                     contentColor = statusColor,
                 )
+                val salaryBadgeText = remember(lead.id, lead.salaryText, lead.jobDescription) {
+                    lead.salaryText.ifBlank { SalaryAnalyticsEngine.parseOfferedSalary(lead)?.rawDisplay.orEmpty() }
+                }
+                if (salaryBadgeText.isNotBlank()) {
+                    BadgePill(
+                        text = salaryBadgeText,
+                        containerColor = SemanticSuccess.copy(alpha = 0.14f),
+                        contentColor = SemanticSuccess,
+                    )
+                }
             }
 
             // Title & Company
@@ -995,22 +1064,31 @@ private fun LeadCard(
                 lead.contactEmail.isNotBlank() && lead.statusEnum == LeadStatus.READY -> {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Button(
                             onClick = onSendNow,
                             modifier = Modifier
                                 .weight(1f)
                                 .testTag("send_now_button_${lead.id}"),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Send Now")
+                            Spacer(Modifier.width(5.dp))
+                            Text("Send", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = onOpenCoverLetter,
+                            modifier = Modifier.testTag("lead_ai_cover_${lead.id}"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("AI Cover", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onSkip,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Text("Skip")
                         }
@@ -1024,21 +1102,46 @@ private fun LeadCard(
                         OutlinedButton(
                             onClick = { onOpenExternalUrl(bestLink) },
                             modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         ) {
                             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(5.dp))
                             Text("Open $linkKind", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = onOpenCoverLetter,
+                            modifier = Modifier.testTag("lead_ai_cover_${lead.id}"),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("AI Cover", maxLines = 1)
                         }
                         if (lead.contactPhone.isNotBlank()) {
                             FilledTonalButton(
                                 onClick = { onDialPhone(lead.contactPhone) },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             ) {
                                 Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Call")
                             }
+                        }
+                    }
+                }
+                else -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onOpenCoverLetter,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("lead_ai_cover_${lead.id}"),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Draft AI Cover Letter")
                         }
                     }
                 }
@@ -1106,6 +1209,8 @@ private fun LeadDetailSheetContent(
     lead: JobLead,
     onOpenUrl: (String) -> Unit,
     onDialPhone: (String) -> Unit,
+    onMoveStage: (KanbanStage) -> Unit,
+    onOpenCoverLetter: () -> Unit,
     onPrepareSend: () -> Unit,
 ) {
     Column(
@@ -1122,11 +1227,48 @@ private fun LeadDetailSheetContent(
                 append(" · ")
                 append(lead.location.ifBlank { "Location not listed" })
                 if (lead.experience.isNotBlank()) append(" · ${lead.experience}")
+                val sal = lead.salaryText.ifBlank { SalaryAnalyticsEngine.parseOfferedSalary(lead)?.rawDisplay.orEmpty() }
+                if (sal.isNotBlank()) append(" · $sal")
                 if (lead.aiMatchScore > 0) append(" · ${lead.aiMatchScore}% AI Match")
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Text("Application Stage", style = MaterialTheme.typography.labelMedium)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            KanbanStage.entries.forEach { stage ->
+                FilterChip(
+                    selected = lead.kanbanStage == stage,
+                    onClick = { onMoveStage(stage) },
+                    label = { Text(stage.title) },
+                )
+            }
+        }
+        if (lead.stageNotes.isNotBlank()) {
+            Text(
+                text = "Notes: ${lead.stageNotes}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        val humanHistory = remember(lead.id, lead.stageHistory, lead.stageNotes, lead.status) {
+            com.example.engine.KanbanCsvExporter.formatHumanHistory(lead)
+        }
+        if (humanHistory.isNotBlank()) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Application History", style = MaterialTheme.typography.labelMedium)
+                Text(
+                    text = humanHistory.replace(" ; ", "\n• ").let { "• $it" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         if (lead.contactEmail.isNotBlank()) {
             Text(
                 text = "Email: ${lead.contactName.ifBlank { "HR / Recruiter" }} <${lead.contactEmail}> (${lead.emailSourceEnum.label})",
@@ -1154,31 +1296,38 @@ private fun LeadDetailSheetContent(
             style = MaterialTheme.typography.bodyMedium,
         )
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            FilledTonalButton(
+                onClick = onOpenCoverLetter,
+                modifier = Modifier.testTag("lead_detail_cover_letter_button"),
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("AI Cover Letter", maxLines = 1)
+            }
             if (lead.bestExternalLink.isNotBlank()) {
                 OutlinedButton(
                     onClick = { onOpenUrl(lead.bestExternalLink) },
-                    modifier = Modifier.weight(1f),
                 ) {
-                    Text("Open Link")
+                    Text("Open Link", maxLines = 1)
                 }
             }
             if (lead.contactPhone.isNotBlank()) {
                 FilledTonalButton(
                     onClick = { onDialPhone(lead.contactPhone) },
-                    modifier = Modifier.weight(1f),
                 ) {
-                    Text("Call")
+                    Text("Call", maxLines = 1)
                 }
             }
             if (lead.contactEmail.isNotBlank()) {
                 Button(
                     onClick = onPrepareSend,
-                    modifier = Modifier.weight(1f),
                 ) {
-                    Text("Draft & Send")
+                    Text("Draft & Send", maxLines = 1)
                 }
             }
         }
@@ -1193,6 +1342,7 @@ private fun SendLeadEmailModal(
     isAiBusy: Boolean,
     onDismiss: () -> Unit,
     onDraftWithAi: ((String, String) -> Unit) -> Unit,
+    onOpenFullStudio: () -> Unit,
     onSend: (String, String, String, Boolean) -> Unit,
 ) {
     var toEmail by remember { mutableStateOf(lead.contactEmail) }
@@ -1219,7 +1369,14 @@ private fun SendLeadEmailModal(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Send Application", style = MaterialTheme.typography.titleLarge)
+                Text("Send Application", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = onOpenFullStudio,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("send_modal_open_studio_button"),
+                ) {
+                    Text("Studio", style = MaterialTheme.typography.labelMedium)
+                }
                 FilledTonalButton(
                     onClick = {
                         onDraftWithAi { genSubj, genBody ->

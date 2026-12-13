@@ -163,15 +163,18 @@ fun AiTrainerScreen(
     }
 
     val tokens = com.example.ui.theme.LocalDesignTokens.current
+    val hasAtmosphericBg = tokens.isLiquidGlass ||
+        com.example.ui.theme.LocalGlassSpec.current.enabled ||
+        com.example.ui.theme.LocalGradientSpec.current.showsBackdrop
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (tokens.isLiquidGlass) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.background),
+            .background(if (hasAtmosphericBg) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.background),
     ) {
         // Integrated Studio Header
         Surface(
-            color = if (tokens.isLiquidGlass) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surface,
-            tonalElevation = if (tokens.isLiquidGlass) 0.dp else 1.dp,
+            color = if (hasAtmosphericBg) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surface,
+            tonalElevation = if (hasAtmosphericBg) 0.dp else 1.dp,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(

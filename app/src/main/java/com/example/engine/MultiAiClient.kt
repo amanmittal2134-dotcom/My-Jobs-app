@@ -60,7 +60,11 @@ class MultiAiClient {
             NetworkSecurityValidator.validatePublicHttpsUrl(profile.effectiveBaseUrl).getOrElse { err ->
                 return@withContext Result.failure(err)
             }
-            NetworkSecurityValidator.validateModelIdentifier(profile.effectiveModel).getOrElse { err ->
+            val normalizedModel = NetworkSecurityValidator.normalizeModelIdentifier(
+                rawModel = profile.effectiveModel,
+                providerType = profile.providerType,
+            )
+            NetworkSecurityValidator.validateModelIdentifier(normalizedModel).getOrElse { err ->
                 return@withContext Result.failure(err)
             }
             val mergedSystem = listOf(systemPrompt.trim(), profile.systemPersona.trim())
@@ -68,13 +72,13 @@ class MultiAiClient {
                 .joinToString("\n")
 
             val raw = when (profile.typeEnum) {
-                AiProviderType.GEMINI_API -> callGeminiRest(profile, apiKey, mergedSystem, userPrompt, expectJson, maxTokens)
-                AiProviderType.ANTHROPIC -> callAnthropic(profile, apiKey, mergedSystem, userPrompt, maxTokens)
+                AiProviderType.GEMINI_API -> callGeminiRest(profile, normalizedModel, apiKey, mergedSystem, userPrompt, expectJson, maxTokens)
+                AiProviderType.ANTHROPIC -> callAnthropic(profile, normalizedModel, apiKey, mergedSystem, userPrompt, maxTokens)
                 AiProviderType.OPENAI,
                 AiProviderType.GROQ,
                 AiProviderType.OPENROUTER,
                 AiProviderType.DEEPSEEK,
-                AiProviderType.CUSTOM_OPENAI -> callOpenAiCompatible(profile, apiKey, mergedSystem, userPrompt, expectJson, maxTokens)
+                AiProviderType.CUSTOM_OPENAI -> callOpenAiCompatible(profile, normalizedModel, apiKey, mergedSystem, userPrompt, expectJson, maxTokens)
             }
             val cleaned = if (expectJson) stripCodeFences(raw) else raw.trim()
             if (cleaned.isBlank()) {
@@ -91,8 +95,114 @@ class MultiAiClient {
         }
     }
 
+    /**
+     * Queries the provider's live `/models` endpoint so users can pick valid model IDs with 1 tap.
+     */
+    suspend fun fetchAvailableModels(
+        type: AiProviderType,
+        rawApiKey: String,
+        rawBaseUrl: String = "",
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        val apiKey = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(rawApiKey)
+        if (apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Paste your ${type.label} API key first to fetch live models."))
+        }
+        val baseUrl = rawBaseUrl.trim().ifBlank { type.defaultBaseUrl }.trimEnd('/')
+        NetworkSecurityValidator.validatePublicHttpsUrl(baseUrl).getOrElse {
+            return@withContext Result.failure(it)
+        }
+
+        return@withContext try {
+            val (modelsUrl, reqBuilder) = when (type) {
+                AiProviderType.GEMINI_API -> {
+                    val url = "$baseUrl/models"
+                    url to Request.Builder().url(url).header("x-goog-api-key", apiKey).get()
+                }
+                AiProviderType.ANTHROPIC -> {
+                    val url = "https://api.anthropic.com/v1/models"
+                    url to Request.Builder()
+                        .url(url)
+                        .header("x-api-key", apiKey)
+                        .header("anthropic-version", "2023-06-01")
+                        .get()
+                }
+                else -> {
+                    val modelsEndpoint = when {
+                        baseUrl.endsWith("/chat/completions") -> baseUrl.removeSuffix("/chat/completions") + "/models"
+                        baseUrl.endsWith("/models") -> baseUrl
+                        else -> "$baseUrl/models"
+                    }
+                    modelsEndpoint to Request.Builder()
+                        .url(modelsEndpoint)
+                        .header("Authorization", "Bearer $apiKey")
+                        .get()
+                }
+            }
+
+            NetworkSecurityValidator.validatePublicHttpsUrl(modelsUrl).getOrElse {
+                return@withContext Result.failure(it)
+            }
+
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(
+                        IllegalStateException("${type.label} HTTP ${resp.code}: ${extractApiError(rawBody)}")
+                    )
+                }
+                val root = JSONObject(rawBody)
+                val parsed: List<String> = when (type) {
+                    AiProviderType.GEMINI_API -> {
+                        val arr = root.optJSONArray("models") ?: JSONArray()
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val obj = arr.optJSONObject(i) ?: continue
+                                val methods = obj.optJSONArray("supportedGenerationMethods")
+                                val supportsText = methods == null || (0 until methods.length()).any {
+                                    methods.optString(it).equals("generateContent", ignoreCase = true)
+                                }
+                                val id = obj.optString("name").removePrefix("models/").trim()
+                                if (supportsText && id.isNotBlank()) add(id)
+                            }
+                        }.sortedByDescending { id ->
+                            when {
+                                id.contains("flash") -> 3
+                                id.contains("pro") -> 2
+                                else -> 1
+                            }
+                        }
+                    }
+                    else -> {
+                        val arr = root.optJSONArray("data") ?: JSONArray()
+                        buildList {
+                            for (i in 0 until arr.length()) {
+                                val id = arr.optJSONObject(i)?.optString("id")?.trim().orEmpty()
+                                if (id.isNotBlank()) add(id)
+                            }
+                        }
+                    }
+                }.distinct().take(40)
+
+                if (parsed.isEmpty()) {
+                    Result.failure(IllegalStateException("No models returned by ${type.label}."))
+                } else {
+                    Result.success(parsed)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(
+                IllegalStateException(
+                    NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "Failed to fetch live models.")
+                )
+            )
+        }
+    }
+
     private fun callGeminiRest(
         profile: AiProviderProfile,
+        normalizedModel: String,
         apiKey: String,
         systemPrompt: String,
         userPrompt: String,
@@ -100,7 +210,7 @@ class MultiAiClient {
         maxTokens: Int,
     ): String {
         val base = profile.effectiveBaseUrl.trimEnd('/')
-        val model = NetworkSecurityValidator.validateModelIdentifier(profile.effectiveModel).getOrThrow()
+        val model = NetworkSecurityValidator.validateModelIdentifier(normalizedModel).getOrThrow()
         val url = "$base/models/$model:generateContent"
 
         val bodyJson = JSONObject().apply {
@@ -153,6 +263,7 @@ class MultiAiClient {
 
     private fun callAnthropic(
         profile: AiProviderProfile,
+        normalizedModel: String,
         apiKey: String,
         systemPrompt: String,
         userPrompt: String,
@@ -160,7 +271,7 @@ class MultiAiClient {
     ): String {
         val url = profile.effectiveBaseUrl.trim()
         val bodyJson = JSONObject().apply {
-            put("model", profile.effectiveModel.trim())
+            put("model", normalizedModel)
             put("max_tokens", maxTokens)
             if (systemPrompt.isNotBlank()) put("system", systemPrompt)
             put(
@@ -201,6 +312,7 @@ class MultiAiClient {
 
     private fun callOpenAiCompatible(
         profile: AiProviderProfile,
+        normalizedModel: String,
         apiKey: String,
         systemPrompt: String,
         userPrompt: String,
@@ -215,7 +327,7 @@ class MultiAiClient {
             put(JSONObject().put("role", "user").put("content", userPrompt))
         }
         val bodyJson = JSONObject().apply {
-            put("model", profile.effectiveModel.trim())
+            put("model", normalizedModel)
             put("messages", messages)
             put("max_tokens", maxTokens)
             if (expectJson && profile.typeEnum != AiProviderType.CUSTOM_OPENAI) {

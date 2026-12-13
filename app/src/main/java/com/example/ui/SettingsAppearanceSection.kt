@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.FontDownload
 import androidx.compose.material.icons.filled.FormatSize
@@ -55,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.WorkspacePreferences
 import com.example.ui.theme.AccentOption
 import com.example.ui.theme.AppFontStyle
+import com.example.ui.theme.GradientMode
 import com.example.ui.theme.LocalDesignTokens
 import com.example.ui.theme.LocalIsDarkTheme
 import com.example.ui.theme.SurfaceStyle
@@ -315,6 +318,111 @@ fun SettingsAppearanceSection(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
+            // iOS WATER GLASS BLUR & TRANSLUCENT FROSTED CARDS
+            var glassIntensitySlider by remember(preferences.glassBlurIntensity) {
+                mutableFloatStateOf(preferences.glassBlurIntensity.toFloat().coerceIn(0.45f, 1.50f))
+            }
+            val glassControlsVisible = preferences.frostedGlassWidgets || activeStyle == UiStyle.LIQUID_GLASS
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f).padding(end = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.BlurOn,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Column {
+                        Text("Water Glass Blur & Frosted Cards", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Translucent frosted blur and specular glass rims on dashboard widgets",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Switch(
+                    checked = glassControlsVisible,
+                    onCheckedChange = { enabled ->
+                        onUpdatePreferences {
+                            it.copy(
+                                frostedGlassWidgets = enabled,
+                                uiStyle = if (!enabled && it.uiStyle == UiStyle.LIQUID_GLASS.key) {
+                                    UiStyle.MATERIAL_EXPRESSIVE.key
+                                } else {
+                                    it.uiStyle
+                                },
+                            )
+                        }
+                    },
+                    modifier = Modifier.testTag("frosted_glass_widgets_switch"),
+                )
+            }
+
+            AnimatedVisibility(visible = glassControlsVisible) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Glass Blur & Frost Depth",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = "${(glassIntensitySlider * 18f).roundToInt()}dp blur",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = glassIntensitySlider,
+                        onValueChange = { raw ->
+                            glassIntensitySlider = raw.coerceIn(0.45f, 1.50f)
+                        },
+                        onValueChangeFinished = {
+                            onUpdatePreferences { it.copy(glassBlurIntensity = glassIntensitySlider.toDouble()) }
+                        },
+                        valueRange = 0.45f..1.50f,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("glass_blur_intensity_slider"),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "Subtle Mist" to 0.60f,
+                            "Water Glass" to 1.00f,
+                            "Deep Frost" to 1.40f,
+                        ).forEach { (presetLabel, presetVal) ->
+                            FilterChip(
+                                selected = kotlin.math.abs(glassIntensitySlider - presetVal) < 0.12f,
+                                onClick = {
+                                    glassIntensitySlider = presetVal
+                                    onUpdatePreferences { it.copy(glassBlurIntensity = presetVal.toDouble()) }
+                                },
+                                label = { Text(presetLabel) },
+                                shape = tokens.chipShape,
+                                modifier = Modifier.testTag("glass_preset_${presetLabel.lowercase().replace(" ", "_")}"),
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
             // SURFACE / BACKGROUND PALETTE STYLE
             Text("Surface Tone", style = MaterialTheme.typography.titleSmall)
             FlowRow(
@@ -361,7 +469,11 @@ fun SettingsAppearanceSection(
                                     )
                                     .clickable {
                                         onUpdatePreferences {
-                                            it.copy(accentColor = accent.key, dynamicColor = false)
+                                            it.copy(
+                                                accentColor = accent.key,
+                                                dynamicColor = false,
+                                                gradientMode = GradientMode.NONE.key,
+                                            )
                                         }
                                     }
                                     .testTag("accent_${accent.key.lowercase()}"),
@@ -387,6 +499,13 @@ fun SettingsAppearanceSection(
                     }
                 }
             }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+            SettingsGradientColorSection(
+                preferences = preferences,
+                onUpdatePreferences = onUpdatePreferences,
+            )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -578,6 +697,7 @@ fun SettingsAppearanceSection(
                                 fontStyle = AppFontStyle.PLUS_JAKARTA_SANS.key,
                                 fontScale = 1.0,
                                 compactDensity = false,
+                                gradientMode = GradientMode.NONE.key,
                             )
                         }
                     },

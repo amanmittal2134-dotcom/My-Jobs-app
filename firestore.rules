@@ -131,7 +131,7 @@ service cloud.firestore {
              data.normalizedCompany is string && data.normalizedCompany.size() <= 200 &&
              data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'INDEED_JOBS', 'DIRECT_LOOKUP'] &&
              data.emailSource in ['TEXT', 'CACHE', 'GOOGLE', 'NONE'] &&
-             data.status in ['READY', 'CAREER_PAGE', 'FILTERED', 'NO_EMAIL', 'DUPLICATE', 'SENT', 'SKIPPED', 'REPLIED', 'BOUNCED', 'APPLIED_MANUAL'] &&
+             data.status in ['READY', 'CAREER_PAGE', 'FILTERED', 'NO_EMAIL', 'DUPLICATE', 'SENT', 'SKIPPED', 'REPLIED', 'BOUNCED', 'APPLIED_MANUAL', 'INTERVIEWING', 'OFFER', 'REJECTED'] &&
              optString(data, 'location', 200) &&
              optString(data, 'experience', 100) &&
              optString(data, 'jobUrl', 1000) &&
@@ -147,6 +147,8 @@ service cloud.firestore {
              optString(data, 'draftBody', 15000) &&
              optString(data, 'sentMessageId', 300) &&
              optString(data, 'apifyRunId', 128) &&
+             optString(data, 'stageNotes', 1000) &&
+             optStringList(data, 'stageHistory', 50) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -281,7 +283,7 @@ service cloud.firestore {
                            'jobUrl', 'contactName', 'contactEmail', 'contactPhone', 'careerUrl', 'applicationLink',
                            'aiMatchScore', 'detectedSkills',
                            'jobDescription', 'sourcePlatform', 'emailSource', 'status',
-                           'draftSubject', 'draftBody', 'sentMessageId', 'apifyRunId',
+                           'draftSubject', 'draftBody', 'sentMessageId', 'apifyRunId', 'stageNotes', 'stageHistory',
                            'createdAt', 'updatedAt'
                          ]) &&
                          isValidLead(incoming(), userId);
@@ -294,7 +296,7 @@ service cloud.firestore {
                            'jobTitle', 'companyName', 'normalizedCompany', 'location', 'experience',
                            'contactName', 'contactEmail', 'contactPhone', 'careerUrl', 'applicationLink',
                            'aiMatchScore', 'detectedSkills',
-                           'emailSource', 'status', 'draftSubject', 'draftBody', 'sentMessageId', 'updatedAt'
+                           'emailSource', 'status', 'draftSubject', 'draftBody', 'sentMessageId', 'stageNotes', 'stageHistory', 'updatedAt'
                          ]);
         allow delete: if isVerifiedOwner(userId) && isValidId(leadId);
       }

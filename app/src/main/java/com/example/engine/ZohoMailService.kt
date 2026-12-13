@@ -5,6 +5,7 @@ import android.util.Log
 import com.example.data.JobLead
 import com.example.data.LeadStatus
 import com.example.data.MailMessage
+import com.example.data.RecruiterReplyPreview
 import com.example.data.ZohoAuthMode
 import com.example.data.ZohoCredentials
 import com.example.data.ZohoRegion
@@ -648,6 +649,97 @@ class ZohoMailService {
             }
         }
         return matches
+    }
+
+    /**
+     * Identifies unread Inbox messages that are replies from recruiters or matched job leads
+     * for the real-time dashboard indicator widget.
+     */
+    fun findUnreadRecruiterReplies(
+        inboxMessages: List<MailMessage>,
+        leads: List<JobLead>,
+    ): List<RecruiterReplyPreview> {
+        val unreadInbox = inboxMessages.filter { it.unread }
+        if (unreadInbox.isEmpty()) return emptyList()
+
+        val activeLeads = leads.filter { it.statusEnum != LeadStatus.SKIPPED && it.statusEnum != LeadStatus.FILTERED }
+        val byEmail = activeLeads
+            .filter { it.contactEmail.isNotBlank() }
+            .associateBy { it.contactEmail.trim().lowercase() }
+
+        val freeMailDomains = setOf(
+            "gmail.com", "yahoo.com", "outlook.com", "hotmail.com",
+            "icloud.com", "proton.me", "protonmail.com", "live.com",
+        )
+        val byDomain = activeLeads
+            .filter { '@' in it.contactEmail }
+            .mapNotNull { lead ->
+                val dom = lead.contactEmail.trim().lowercase().substringAfter('@')
+                if (dom.isBlank() || dom in freeMailDomains) null else dom to lead
+            }
+            .toMap()
+
+        val recruiterKeywords = listOf(
+            "interview", "shortlisted", "talent acquisition", "recruiter",
+            "hiring team", "hiring manager", "next round", "technical round",
+            "hr team", "assessment", "coding challenge", "offer letter",
+            "application for", "your application", "resume review",
+        )
+
+        return unreadInbox.mapNotNull { msg ->
+            val rawEmail = EmailContentSanitizer.extractRawEmail(msg.fromAddress).lowercase()
+            val senderName = EmailContentSanitizer.senderDisplayName(msg.fromAddress)
+            val fromLower = msg.fromAddress.lowercase()
+            val cleanedSnippet = EmailContentSanitizer.cleanHtmlToReadableText(msg.snippet)
+            val combinedText = "${msg.subject} $cleanedSnippet $fromLower".lowercase()
+
+            // Exclude automated bounce & delivery failure notices
+            val isBounce = "mailer-daemon" in fromLower ||
+                "postmaster" in fromLower ||
+                "delivery status" in combinedText ||
+                "undelivered" in combinedText ||
+                "address not found" in combinedText
+            if (isBounce) return@mapNotNull null
+
+            val domain = rawEmail.substringAfter('@', "")
+            val directLead = byEmail[rawEmail]
+                ?: domain.takeIf { it.isNotBlank() && it !in freeMailDomains }?.let { byDomain[it] }
+                ?: activeLeads.firstOrNull { lead ->
+                    val company = lead.companyName.trim().lowercase()
+                    val title = lead.jobTitle.trim().lowercase()
+                    val isReplyThread = msg.subject.trim().startsWith("Re:", ignoreCase = true)
+                    (company.length >= 4 && company in combinedText) ||
+                        (isReplyThread && title.length >= 6 && title in combinedText)
+                }
+
+            val keywordMatch = recruiterKeywords.any { it in combinedText } ||
+                rawEmail.startsWith("hr@") ||
+                rawEmail.startsWith("careers@") ||
+                rawEmail.startsWith("talent@") ||
+                rawEmail.startsWith("recruiting@") ||
+                rawEmail.startsWith("jobs@")
+
+            if (directLead == null && !keywordMatch) return@mapNotNull null
+
+            val inferredCompany = directLead?.companyName?.takeIf { it.isNotBlank() }
+                ?: domain.substringBefore('.')
+                    .takeIf { domain.isNotBlank() && domain !in freeMailDomains && it.length >= 2 }
+                    ?.replaceFirstChar { it.uppercase() }
+                ?: senderName
+
+            RecruiterReplyPreview(
+                messageId = msg.messageId,
+                leadId = directLead?.id.orEmpty(),
+                companyName = inferredCompany,
+                jobTitle = directLead?.jobTitle.orEmpty(),
+                senderName = senderName.ifBlank { rawEmail },
+                senderEmail = rawEmail,
+                subject = EmailContentSanitizer.cleanHtmlToReadableText(msg.subject).ifBlank { "(No Subject)" },
+                snippet = cleanedSnippet,
+                receivedTimeMs = msg.receivedTimeMs,
+                directLeadMatch = directLead != null,
+            )
+        }.sortedByDescending { it.receivedTimeMs }
     }
 
     // --- PRIVATE ZOHO REST HELPERS ---

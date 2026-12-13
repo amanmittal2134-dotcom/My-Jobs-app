@@ -99,6 +99,8 @@ fun MailClientScreen(
     errorMessage: String?,
     externalComposeRequest: ComposeEmailRequest?,
     onExternalComposeConsumed: () -> Unit,
+    externalOpenMessageId: String? = null,
+    onExternalOpenMessageConsumed: () -> Unit = {},
     onSelectFolder: (MailFolder) -> Unit,
     onRefreshAll: () -> Unit,
     onSyncReplies: () -> Unit,
@@ -144,6 +146,23 @@ fun MailClientScreen(
     }
     val syncedSelected = remember(selectedMessage, allCombined) {
         selectedMessage?.let { sel -> allCombined.firstOrNull { it.messageId == sel.messageId } ?: sel }
+    }
+
+    LaunchedEffect(externalOpenMessageId, allCombined) {
+        if (!externalOpenMessageId.isNullOrBlank()) {
+            val target = allCombined.firstOrNull { it.messageId == externalOpenMessageId }
+            if (target != null) {
+                selectedMessage = target
+                loadedBody = target.bodyText.ifBlank { target.snippet }
+                onMarkMessageRead(target)
+                isLoadingBody = true
+                onLoadBody(target) { full ->
+                    loadedBody = full
+                    isLoadingBody = false
+                }
+                onExternalOpenMessageConsumed()
+            }
+        }
     }
 
     // Match messages against scraped JobLeads for the smart "Recruiters" folder & badges

@@ -13,6 +13,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -342,6 +343,8 @@ fun RelayDeskTheme(
     surfaceStyle: SurfaceStyle = SurfaceStyle.DEFAULT,
     fontStyle: AppFontStyle = AppFontStyle.PLUS_JAKARTA_SANS,
     fontScale: Float = 1.0f,
+    gradientSpec: GradientSpec = GradientSpec(),
+    glassSpec: GlassSpec = GlassSpec(),
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
@@ -349,7 +352,7 @@ fun RelayDeskTheme(
         uiStyle == UiStyle.MATERIAL_EXPRESSIVE &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
-    val colorScheme = remember(darkTheme, accent, uiStyle, surfaceStyle, useAndroidDynamic) {
+    val baseColorScheme = remember(darkTheme, accent, uiStyle, surfaceStyle, useAndroidDynamic) {
         if (useAndroidDynamic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         } else {
@@ -358,6 +361,37 @@ fun RelayDeskTheme(
                 accent = accent,
                 uiStyle = uiStyle,
                 surfaceStyle = surfaceStyle,
+            )
+        }
+    }
+    val colorScheme = remember(baseColorScheme, gradientSpec, darkTheme, useAndroidDynamic) {
+        if (!gradientSpec.isActive || useAndroidDynamic) {
+            baseColorScheme
+        } else {
+            val leadStop = gradientSpec.stops.first()
+            val tailStop = gradientSpec.stops.last()
+            val adaptedPrimary = if (darkTheme) {
+                if (leadStop.luminance() < 0.35f) lerp(leadStop, Color.White, 0.35f) else leadStop
+            } else {
+                if (leadStop.luminance() > 0.65f) lerp(leadStop, Color(0xFF0F172A), 0.30f) else leadStop
+            }
+            val adaptedOnPrimary = if (adaptedPrimary.luminance() > 0.56f) Color(0xFF0F172A) else Color.White
+            val adaptedContainer = if (darkTheme) {
+                lerp(baseColorScheme.surfaceContainerHigh, adaptedPrimary, 0.32f)
+            } else {
+                lerp(Color.White, adaptedPrimary, 0.16f)
+            }
+            val adaptedTertiary = if (darkTheme) {
+                if (tailStop.luminance() < 0.35f) lerp(tailStop, Color.White, 0.32f) else tailStop
+            } else {
+                if (tailStop.luminance() > 0.65f) lerp(tailStop, Color(0xFF0F172A), 0.25f) else tailStop
+            }
+            baseColorScheme.copy(
+                primary = adaptedPrimary,
+                onPrimary = adaptedOnPrimary,
+                primaryContainer = adaptedContainer,
+                onPrimaryContainer = baseColorScheme.onSurface,
+                tertiary = adaptedTertiary,
             )
         }
     }
@@ -382,6 +416,8 @@ fun RelayDeskTheme(
     CompositionLocalProvider(
         LocalDesignTokens provides tokens,
         LocalIsDarkTheme provides darkTheme,
+        LocalGradientSpec provides gradientSpec,
+        LocalGlassSpec provides glassSpec,
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

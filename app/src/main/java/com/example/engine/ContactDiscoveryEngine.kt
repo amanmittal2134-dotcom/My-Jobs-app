@@ -108,6 +108,11 @@ class ContactDiscoveryEngine(
             item.optString("jobDescription"),
         )
 
+        val structuredSalary = extractStructuredSalaryFromJson(item)
+        val salaryText = structuredSalary.ifBlank {
+            ApifyNormalizer.extractSalaryText("$rawTitle\n$description")
+        }
+
         val contactName = firstNonBlank(
             item.optString("recruiterName"),
             item.optString("authorName"),
@@ -147,6 +152,7 @@ class ContactDiscoveryEngine(
             normalizedCompany = normalizedComp,
             location = location.take(180),
             experience = experience.take(90),
+            salaryText = salaryText.take(120),
             jobUrl = jobUrl.take(950),
             contactName = contactName.take(140),
             contactEmail = directEmail.take(240),
@@ -164,6 +170,42 @@ class ContactDiscoveryEngine(
             },
             apifyRunId = apifyRunId,
         )
+    }
+
+    private fun extractStructuredSalaryFromJson(item: JSONObject): String {
+        val rawStr = firstNonBlank(
+            item.optString("salary"),
+            item.optString("salaryRange"),
+            item.optString("ctc"),
+            item.optString("compensation"),
+            item.optString("pay"),
+            item.optString("stipend"),
+        )
+        if (rawStr.isNotBlank() &&
+            !rawStr.startsWith("{") &&
+            !rawStr.equals("Not Disclosed", ignoreCase = true) &&
+            !rawStr.equals("Not specified", ignoreCase = true)
+        ) {
+            return rawStr.trim()
+        }
+        val salaryObj = item.optJSONObject("salary")
+            ?: item.optJSONObject("salaryInfo")
+            ?: item.optJSONObject("baseSalary")
+            ?: return ""
+        val minVal = salaryObj.optString("min").ifBlank { salaryObj.optString("minValue") }
+        val maxVal = salaryObj.optString("max").ifBlank { salaryObj.optString("maxValue") }
+        val currency = salaryObj.optString("currency").ifBlank { salaryObj.optString("currencyCode") }
+        val period = salaryObj.optString("unitText").ifBlank { salaryObj.optString("period") }
+        return listOfNotNull(
+            currency.takeIf { it.isNotBlank() },
+            when {
+                minVal.isNotBlank() && maxVal.isNotBlank() -> "$minVal - $maxVal"
+                minVal.isNotBlank() -> minVal
+                maxVal.isNotBlank() -> maxVal
+                else -> null
+            },
+            period.takeIf { it.isNotBlank() },
+        ).joinToString(" ").trim()
     }
 
     suspend fun enrichLeadsCreditEfficiently(
@@ -184,7 +226,16 @@ class ContactDiscoveryEngine(
     ): EnrichedBatchResult {
         val cacheByNorm = existingCache.associateBy { it.normalizedCompany }.toMutableMap()
         val emailedCompanies = existingLeads
-            .filter { it.statusEnum in setOf(LeadStatus.SENT, LeadStatus.REPLIED, LeadStatus.APPLIED_MANUAL) }
+            .filter {
+                it.statusEnum in setOf(
+                    LeadStatus.SENT,
+                    LeadStatus.REPLIED,
+                    LeadStatus.APPLIED_MANUAL,
+                    LeadStatus.INTERVIEWING,
+                    LeadStatus.OFFER,
+                    LeadStatus.REJECTED,
+                )
+            }
             .mapNotNull { it.normalizedCompany.takeIf { c -> c.isNotBlank() } }
             .toSet()
         val emailedAddresses = existingLeads

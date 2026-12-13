@@ -3,6 +3,11 @@ package com.example.ui
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,12 +31,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.MarkEmailUnread
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -39,22 +47,32 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -71,18 +89,27 @@ import com.example.data.JobSourcePlatform
 import com.example.data.LeadStatus
 import com.example.data.LinkedInPostDateFilter
 import com.example.data.OutreachQueueState
+import com.example.data.RecruiterReplyPreview
 import com.example.data.SortOption
 import com.example.data.WorkspacePreferences
+import com.example.data.ZohoInboxLiveStatus
 import com.example.engine.ApifyNormalizer
 import com.example.security.NetworkSecurityValidator
+import com.example.ui.theme.FrostedGlassTile
 import com.example.ui.theme.LocalDesignTokens
+import com.example.ui.theme.LocalGlassSpec
+import com.example.ui.theme.LocalGradientSpec
+import com.example.ui.theme.LocalIsDarkTheme
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.RelayCard
 import com.example.ui.theme.RelayPrimaryButton
 import com.example.ui.theme.RelaySectionLabel
 import com.example.ui.theme.RelayTonalButton
+import com.example.ui.theme.SemanticDanger
+import com.example.ui.theme.SemanticInfo
 import com.example.ui.theme.SemanticSuccess
 import com.example.ui.theme.SemanticWarning
+import kotlinx.coroutines.delay
 
 @Composable
 fun OverviewScreen(
@@ -101,17 +128,22 @@ fun OverviewScreen(
     isAiBusy: Boolean,
     activeApifyLabel: String?,
     zohoConnected: Boolean,
+    zohoLiveStatus: ZohoInboxLiveStatus,
     onUpdateForm: ((CampaignFormState) -> CampaignFormState) -> Unit,
     onAutoFillPrompt: () -> Unit,
     onLaunchCampaign: () -> Unit,
     onToggleQueuePause: () -> Unit,
     onComposeQuickEmail: () -> Unit,
+    onOpenCoverLetterStudio: () -> Unit,
     onSyncReplies: () -> Unit,
+    onToggleZohoAutoPolling: () -> Unit,
+    onOpenRecruiterMessage: (String) -> Unit,
     onOpenAiStudio: () -> Unit,
     onOpenAiTrainer: () -> Unit,
     onOpenApiKeys: () -> Unit,
     onOpenAppearance: () -> Unit,
     onJumpToLeads: () -> Unit,
+    onOpenSalaryChart: () -> Unit = {},
     onJumpToMail: () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
@@ -122,10 +154,11 @@ fun OverviewScreen(
     val verticalGap = if (preferences.compactDensity) (tokens.sectionSpacing - 4.dp).coerceAtLeast(8.dp) else tokens.sectionSpacing
     val firstName = preferences.senderFullName.trim().substringBefore(" ").ifBlank { "there" }
 
+    val hasAtmosphericBackdrop = tokens.isLiquidGlass || LocalGlassSpec.current.enabled || LocalGradientSpec.current.showsBackdrop
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(if (tokens.isLiquidGlass) Color.Transparent else MaterialTheme.colorScheme.background),
+            .background(if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.background),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(verticalGap),
     ) {
@@ -185,8 +218,28 @@ fun OverviewScreen(
             }
         }
 
-        // 2. CLEAN NATIVE QUICK ACTIONS ROW
+        // 2. CLEAN NATIVE QUICK ACTIONS ROW (Frosted glass pills when water-glass is active)
         item(key = "home_quick_actions") {
+            val useGlassChips = tokens.isLiquidGlass || LocalGlassSpec.current.enabled
+            val isDark = LocalIsDarkTheme.current
+            val chipColors = if (useGlassChips) {
+                AssistChipDefaults.assistChipColors(
+                    containerColor = if (isDark) Color(0xFF1A2A42).copy(alpha = 0.56f) else Color.White.copy(alpha = 0.72f),
+                    labelColor = MaterialTheme.colorScheme.onSurface,
+                    leadingIconContentColor = MaterialTheme.colorScheme.primary,
+                )
+            } else {
+                AssistChipDefaults.assistChipColors()
+            }
+            val chipBorder = if (useGlassChips) {
+                AssistChipDefaults.assistChipBorder(
+                    enabled = true,
+                    borderColor = if (isDark) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.92f),
+                    borderWidth = 1.dp,
+                )
+            } else {
+                AssistChipDefaults.assistChipBorder(enabled = true)
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -194,8 +247,28 @@ fun OverviewScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 AssistChip(
+                    onClick = onOpenCoverLetterStudio,
+                    shape = tokens.chipShape,
+                    colors = chipColors,
+                    border = chipBorder,
+                    leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Cover Letter") },
+                    modifier = Modifier.testTag("quick_action_cover_letter"),
+                )
+                AssistChip(
+                    onClick = onOpenSalaryChart,
+                    shape = tokens.chipShape,
+                    colors = chipColors,
+                    border = chipBorder,
+                    leadingIcon = { Icon(Icons.Default.BarChart, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text("Salary Chart") },
+                    modifier = Modifier.testTag("quick_action_salary_chart"),
+                )
+                AssistChip(
                     onClick = onOpenAiTrainer,
                     shape = tokens.chipShape,
+                    colors = chipColors,
+                    border = chipBorder,
                     leadingIcon = { Icon(Icons.Default.Psychology, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text("Train AI") },
                     modifier = Modifier.testTag("quick_action_train_ai"),
@@ -203,6 +276,8 @@ fun OverviewScreen(
                 AssistChip(
                     onClick = onComposeQuickEmail,
                     shape = tokens.chipShape,
+                    colors = chipColors,
+                    border = chipBorder,
                     leadingIcon = { Icon(Icons.Default.Create, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text("Compose") },
                     modifier = Modifier.testTag("quick_action_compose"),
@@ -210,6 +285,8 @@ fun OverviewScreen(
                 AssistChip(
                     onClick = onSyncReplies,
                     shape = tokens.chipShape,
+                    colors = chipColors,
+                    border = chipBorder,
                     leadingIcon = { Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text("Sync Mail") },
                     modifier = Modifier.testTag("quick_action_sync"),
@@ -217,11 +294,25 @@ fun OverviewScreen(
                 AssistChip(
                     onClick = onOpenAppearance,
                     shape = tokens.chipShape,
+                    colors = chipColors,
+                    border = chipBorder,
                     leadingIcon = { Icon(Icons.Default.Palette, contentDescription = null, modifier = Modifier.size(16.dp)) },
                     label = { Text("UI Style") },
                     modifier = Modifier.testTag("quick_action_appearance"),
                 )
             }
+        }
+
+        // 2.5 REAL-TIME ZOHO MAIL RECRUITER INBOX INDICATOR WIDGET
+        item(key = "home_zoho_live_widget") {
+            ZohoRecruiterInboxWidget(
+                liveStatus = zohoLiveStatus,
+                onSyncNow = onSyncReplies,
+                onToggleAutoPolling = onToggleZohoAutoPolling,
+                onOpenMailInbox = onJumpToMail,
+                onOpenRecruiterMessage = onOpenRecruiterMessage,
+                onConnectZoho = onOpenApiKeys,
+            )
         }
 
         // 3. DAILY GOAL & CLEAN METRICS OVERVIEW
@@ -283,6 +374,16 @@ fun OverviewScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // 3.5 OFFERED SALARY BENCHMARK PREVIEW
+        if (leads.isNotEmpty()) {
+            item(key = "home_salary_benchmark") {
+                SalaryInsightsPreviewCard(
+                    leads = leads,
+                    onOpenSalaryChart = onOpenSalaryChart,
+                )
             }
         }
 
@@ -353,27 +454,31 @@ private fun InlineStatusDot(
     onClick: () -> Unit,
     tag: String,
 ) {
-    Row(
-        modifier = Modifier
-            .clip(CircleShape)
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp)
-            .testTag(tag),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    val dotTint = if (healthy) SemanticSuccess else SemanticWarning
+    FrostedGlassTile(
+        shape = CircleShape,
+        tintColor = dotTint,
+        onClick = onClick,
+        modifier = Modifier.testTag(tag),
     ) {
-        Box(
-            modifier = Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(if (healthy) SemanticSuccess else SemanticWarning)
-        )
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotTint)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -387,10 +492,10 @@ private fun NativeMetricCell(
     onClick: () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
-    Surface(
+    FrostedGlassTile(
         onClick = onClick,
         shape = tokens.innerTileShape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        tintColor = tint,
         modifier = modifier,
     ) {
         Column(
@@ -447,12 +552,20 @@ private fun CooldownQueueCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                Icon(
-                    imageVector = Icons.Default.Schedule,
-                    contentDescription = "Cooldown queue timer",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(22.dp),
-                )
+                FrostedGlassTile(
+                    shape = CircleShape,
+                    tintColor = MaterialTheme.colorScheme.primary,
+                    highlighted = queueState.active && !queueState.paused,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Schedule,
+                        contentDescription = "Cooldown queue timer",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .size(20.dp),
+                    )
+                }
                 Column {
                     Text(
                         text = "${cooldownMinutes}-min Send Queue",
@@ -860,9 +973,10 @@ private fun CampaignLauncherCard(
         }
 
         AnimatedVisibility(visible = isCampaignRunning && progressLabel.isNotBlank()) {
-            Surface(
+            FrostedGlassTile(
                 shape = tokens.innerTileShape,
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                tintColor = MaterialTheme.colorScheme.primary,
+                highlighted = true,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -874,7 +988,7 @@ private fun CampaignLauncherCard(
                     Text(
                         text = progressLabel,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
             }
@@ -925,12 +1039,8 @@ private fun CreditSummaryCard(summary: CreditUsageSummary) {
 @Composable
 private fun CreditStatCell(modifier: Modifier, label: String, value: String) {
     val tokens = LocalDesignTokens.current
-    Surface(
+    FrostedGlassTile(
         shape = tokens.innerTileShape,
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = if (tokens.cardBorderWidth > 0.dp) {
-            BorderStroke(tokens.cardBorderWidth, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-        } else null,
         modifier = modifier,
     ) {
         Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
@@ -952,3 +1062,467 @@ private fun CreditStatCell(modifier: Modifier, label: String, value: String) {
         }
     }
 }
+
+@Composable
+private fun ZohoRecruiterInboxWidget(
+    liveStatus: ZohoInboxLiveStatus,
+    onSyncNow: () -> Unit,
+    onToggleAutoPolling: () -> Unit,
+    onOpenMailInbox: () -> Unit,
+    onOpenRecruiterMessage: (String) -> Unit,
+    onConnectZoho: () -> Unit,
+) {
+    val tokens = LocalDesignTokens.current
+    val unreadRecruiterCount = liveStatus.unreadRecruiterReplies.size
+
+    // Periodic UI clock tick to render accurate relative sync age ("Synced 15s ago")
+    var nowMs by remember(liveStatus.lastSyncedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(liveStatus.lastSyncedAtMs, liveStatus.connected) {
+        if (!liveStatus.connected) return@LaunchedEffect
+        while (true) {
+            delay(5_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    val infiniteTransition = rememberInfiniteTransition(label = "zoho_live_dot_pulse")
+    val pulseScale = infiniteTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.65f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "pulse_scale",
+    ).value
+    val pulseAlpha = infiniteTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "pulse_alpha",
+    ).value
+
+    val statusColor = when {
+        !liveStatus.connected -> SemanticWarning
+        liveStatus.errorMessage != null -> SemanticDanger
+        !liveStatus.autoPollingEnabled -> SemanticWarning
+        else -> SemanticSuccess
+    }
+    val statusBadgeText = when {
+        !liveStatus.connected -> "SETUP"
+        liveStatus.isSyncing -> "SYNCING"
+        !liveStatus.autoPollingEnabled -> "PAUSED"
+        else -> "LIVE"
+    }
+
+    val syncAgeLabel = remember(liveStatus.lastSyncedAtMs, nowMs, liveStatus.connected, liveStatus.isSyncing) {
+        when {
+            !liveStatus.connected -> "Zoho Mail not connected"
+            liveStatus.isSyncing && liveStatus.lastSyncedAtMs == 0L -> "Connecting to Zoho Mail..."
+            liveStatus.lastSyncedAtMs == 0L -> "Waiting for first sync"
+            else -> {
+                val diffSec = ((nowMs - liveStatus.lastSyncedAtMs) / 1000L).coerceAtLeast(0L)
+                when {
+                    diffSec < 10L -> "Synced just now"
+                    diffSec < 60L -> "Synced ${diffSec}s ago"
+                    else -> "Synced ${diffSec / 60L}m ago"
+                }
+            }
+        }
+    }
+
+    RelayCard(
+        highlighted = unreadRecruiterCount > 0,
+        verticalSpacing = 12.dp,
+        modifier = Modifier.testTag("zoho_live_inbox_widget"),
+    ) {
+        // Header Row: Live Pulsing Dot + Title + Auto-Poll & Refresh Actions
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier.size(14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (liveStatus.connected && liveStatus.autoPollingEnabled) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .graphicsLayer {
+                                scaleX = pulseScale
+                                scaleY = pulseScale
+                                alpha = pulseAlpha
+                            }
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(statusColor)
+                )
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Zoho Recruiter Inbox",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Surface(
+                        shape = tokens.chipShape,
+                        color = statusColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
+                    ) {
+                        Text(
+                            text = statusBadgeText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = statusColor,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = buildString {
+                        if (liveStatus.accountEmail.isNotBlank()) {
+                            append(liveStatus.accountEmail)
+                            append(" · ")
+                        }
+                        append(syncAgeLabel)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (liveStatus.connected) {
+                IconButton(
+                    onClick = onToggleAutoPolling,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("zoho_live_autopoll_toggle"),
+                ) {
+                    Icon(
+                        imageVector = if (liveStatus.autoPollingEnabled) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (liveStatus.autoPollingEnabled) "Pause real-time Zoho inbox watcher" else "Resume real-time Zoho inbox watcher",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(
+                    onClick = onSyncNow,
+                    enabled = !liveStatus.isSyncing,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("zoho_live_sync_button"),
+                ) {
+                    if (liveStatus.isSyncing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Sync,
+                            contentDescription = "Sync Zoho Mail inbox now",
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!liveStatus.connected) {
+            FrostedGlassTile(
+                shape = tokens.innerTileShape,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Connect Zoho Mail via OAuth2 or SMTP/IMAP to monitor unread recruiter replies in real time.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    RelayTonalButton(
+                        onClick = onConnectZoho,
+                        modifier = Modifier.testTag("zoho_live_connect_button"),
+                    ) {
+                        Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Connect Zoho Mail")
+                    }
+                }
+            }
+        } else {
+            // Unread Recruiter Replies Count & Total Unread Strip
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FrostedGlassTile(
+                    shape = tokens.innerTileShape,
+                    tintColor = if (unreadRecruiterCount > 0) SemanticSuccess else null,
+                    highlighted = unreadRecruiterCount > 0,
+                    modifier = Modifier.weight(1.3f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (unreadRecruiterCount > 0) Icons.Default.NotificationsActive else Icons.Default.CheckCircle,
+                            contentDescription = null,
+                            tint = if (unreadRecruiterCount > 0) SemanticSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column {
+                            Text(
+                                text = unreadRecruiterCount.toString(),
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    fontFamily = MonoFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                color = if (unreadRecruiterCount > 0) SemanticSuccess else MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Unread Recruiter Replies",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                FrostedGlassTile(
+                    shape = tokens.innerTileShape,
+                    modifier = Modifier.weight(0.9f),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = liveStatus.unreadInboxCount.toString(),
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                fontFamily = MonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Inbox Unread",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+
+            if (!liveStatus.errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = tokens.innerTileShape,
+                    color = SemanticDanger.copy(alpha = 0.10f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = liveStatus.errorMessage,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SemanticDanger,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                }
+            }
+
+            if (liveStatus.unreadRecruiterReplies.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    liveStatus.unreadRecruiterReplies.take(3).forEach { reply ->
+                        RecruiterReplyStatusRow(
+                            reply = reply,
+                            nowMs = nowMs,
+                            onClick = { onOpenRecruiterMessage(reply.messageId) },
+                        )
+                    }
+                    if (unreadRecruiterCount > 3) {
+                        Text(
+                            text = "+${unreadRecruiterCount - 3} more unread recruiter replies in Mail",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clickable(onClick = onOpenMailInbox)
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = if (liveStatus.autoPollingEnabled) {
+                        "Watching Zoho Mail every 30s — new recruiter responses pop in here automatically."
+                    } else {
+                        "Live 30s watcher is paused. Tap Play or Sync anytime to check replies."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenMailInbox,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("zoho_live_open_mail_button"),
+                ) {
+                    Icon(Icons.Default.Email, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Open Mail", maxLines = 1)
+                }
+                RelayTonalButton(
+                    onClick = onSyncNow,
+                    enabled = !liveStatus.isSyncing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("zoho_live_sync_replies_button"),
+                ) {
+                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (liveStatus.isSyncing) "Syncing..." else "Sync Replies", maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecruiterReplyStatusRow(
+    reply: RecruiterReplyPreview,
+    nowMs: Long,
+    onClick: () -> Unit,
+) {
+    val tokens = LocalDesignTokens.current
+    val timeLabel = remember(reply.receivedTimeMs, nowMs) {
+        if (reply.receivedTimeMs <= 0L) "New"
+        else {
+            val mins = ((nowMs - reply.receivedTimeMs) / 60_000L).coerceAtLeast(0L)
+            when {
+                mins < 1L -> "Just now"
+                mins < 60L -> "${mins}m ago"
+                mins < 1440L -> "${mins / 60L}h ago"
+                else -> "${mins / 1440L}d ago"
+            }
+        }
+    }
+
+    FrostedGlassTile(
+        onClick = onClick,
+        shape = tokens.innerTileShape,
+        tintColor = SemanticSuccess,
+        highlighted = reply.directLeadMatch,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("zoho_live_reply_card_${reply.messageId}"),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(SemanticSuccess)
+                    )
+                    Text(
+                        text = reply.companyName.ifBlank { reply.senderName },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Surface(
+                        shape = tokens.chipShape,
+                        color = if (reply.directLeadMatch) SemanticSuccess.copy(alpha = 0.14f) else SemanticInfo.copy(alpha = 0.14f),
+                    ) {
+                        Text(
+                            text = if (reply.directLeadMatch) "Matched Lead" else "Recruiter",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (reply.directLeadMatch) SemanticSuccess else SemanticInfo,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = timeLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (reply.jobTitle.isNotBlank()) {
+                Text(
+                    text = "${reply.jobTitle} · ${reply.senderName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = reply.subject,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (reply.snippet.isNotBlank()) {
+                Text(
+                    text = reply.snippet,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+

@@ -2,9 +2,13 @@ package com.example.engine
 
 import android.util.Log
 import com.example.data.AiProviderProfile
+import com.example.data.AiProviderType
 import com.example.data.AiTrainerMessage
 import com.example.data.AiTrainingProfile
 import com.example.data.CampaignFormState
+import com.example.data.CoverLetterGenerationState
+import com.example.data.CoverLetterLength
+import com.example.data.CoverLetterTone
 import com.example.data.JobLead
 import com.example.data.JobSourcePlatform
 import com.example.data.ResumeRecord
@@ -26,6 +30,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
@@ -141,6 +147,18 @@ class RelayDeskAiService(
         )
     )
 
+    private val coverLetterStudioSchema = Schema.obj(
+        properties = mapOf(
+            "subject" to Schema.string(description = "Crisp, tailored email subject line under 90 characters"),
+            "body" to Schema.string(description = "Customized outreach email / cover letter body tailored to the scraped job description"),
+            "matchedHighlights" to Schema.array(
+                items = Schema.string(),
+                description = "2 to 5 concrete matched skills, tools, or outcomes tied to the scraped job description"
+            ),
+            "openingHook" to Schema.string(description = "1-line summary of the tailored personalization hook"),
+        )
+    )
+
     private val trainingChatSchema = Schema.obj(
         properties = mapOf(
             "reply" to Schema.string(description = "Helpful conversational response to the user in the AI Training Studio"),
@@ -203,6 +221,12 @@ class RelayDeskAiService(
     private val fallbackDraftModel by lazy {
         Firebase.ai.generativeModel(FALLBACK_MODEL, structuredConfig(coverLetterSchema, ThinkingLevel.MINIMAL))
     }
+    private val primaryCoverLetterStudioModel by lazy {
+        Firebase.ai.generativeModel(PRIMARY_MODEL, structuredConfig(coverLetterStudioSchema, ThinkingLevel.LOW))
+    }
+    private val fallbackCoverLetterStudioModel by lazy {
+        Firebase.ai.generativeModel(FALLBACK_MODEL, structuredConfig(coverLetterStudioSchema, ThinkingLevel.MINIMAL))
+    }
     private val primaryTrainingChatModel by lazy {
         Firebase.ai.generativeModel(PRIMARY_MODEL, structuredConfig(trainingChatSchema, ThinkingLevel.LOW))
     }
@@ -224,6 +248,12 @@ class RelayDeskAiService(
 
     suspend fun testExternalProvider(profile: AiProviderProfile): Result<Pair<String, Long>> =
         multiAiClient.testProvider(profile)
+
+    suspend fun fetchAvailableModels(
+        type: AiProviderType,
+        rawApiKey: String,
+        rawBaseUrl: String = "",
+    ): Result<List<String>> = multiAiClient.fetchAvailableModels(type, rawApiKey, rawBaseUrl)
 
     suspend fun parseQuickPrompt(
         naturalLanguagePrompt: String,
@@ -524,6 +554,132 @@ class RelayDeskAiService(
         } catch (e: Exception) {
             Log.e(TAG, "generateTailoredOutreach failed", e)
             Result.failure(Exception(e.localizedMessage ?: "Failed to draft tailored outreach email."))
+        }
+    }
+
+    /**
+     * Streams a tailored cover letter & outreach email directly through Firebase AI Logic
+     * (`gemini-4-hydrogen` primary -> `gemini-3.5-flash-lite` fallback on transient failures)
+     * grounded in the selected scraped job description, user resume, and AI training profile.
+     */
+    fun streamCoverLetterWithFirebaseAi(
+        lead: JobLead,
+        tone: CoverLetterTone,
+        length: CoverLetterLength,
+        customFocusPrompt: String,
+        includeResumeContext: Boolean,
+        includePortfolioLinks: Boolean,
+        resume: ResumeRecord?,
+        prefs: WorkspacePreferences,
+        training: AiTrainingProfile?,
+        isCustomJobDescription: Boolean = false,
+    ): Flow<CoverLetterGenerationState> = flow {
+        emit(CoverLetterGenerationState.Loading("Firebase AI · $PRIMARY_MODEL"))
+
+        val trainingBlock = buildTrainingContextBlock(training, training?.outreachPrompt.orEmpty())
+        val prompt = CoverLetterPromptBuilder.buildPrompt(
+            lead = lead,
+            tone = tone,
+            length = length,
+            customFocusPrompt = customFocusPrompt,
+            includeResumeContext = includeResumeContext,
+            includePortfolioLinks = includePortfolioLinks,
+            resume = resume,
+            prefs = prefs,
+            trainingBlock = trainingBlock,
+            trainingProfile = training,
+            isCustomJobDescription = isCustomJobDescription,
+        )
+
+        suspend fun streamFromModel(
+            model: GenerativeModel,
+            modelName: String,
+            timeoutMs: Long,
+            emitPreview: suspend (String) -> Unit,
+        ): Pair<String, String> = withTimeout(timeoutMs) {
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                    val preview = CoverLetterPromptBuilder.extractLiveStreamingPreview(buffer.toString())
+                    if (preview.isNotBlank()) {
+                        emitPreview(preview)
+                    }
+                }
+            }
+            val full = buffer.toString()
+            if (full.isBlank()) throw IllegalStateException("Firebase AI returned an empty response.")
+            full to modelName
+        }
+
+        try {
+            val (rawJson, usedModel) = try {
+                streamFromModel(
+                    model = primaryCoverLetterStudioModel,
+                    modelName = "Firebase AI · $PRIMARY_MODEL",
+                    timeoutMs = PRIMARY_TIMEOUT_MS,
+                ) { preview ->
+                    emit(CoverLetterGenerationState.Streaming("Firebase AI · $PRIMARY_MODEL", preview))
+                }
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Primary cover letter model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+                emit(CoverLetterGenerationState.Loading("Firebase AI · $FALLBACK_MODEL (failover)"))
+                streamFromModel(
+                    model = fallbackCoverLetterStudioModel,
+                    modelName = "Firebase AI · $FALLBACK_MODEL",
+                    timeoutMs = FALLBACK_TIMEOUT_MS,
+                ) { preview ->
+                    emit(CoverLetterGenerationState.Streaming("Firebase AI · $FALLBACK_MODEL", preview))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) throw e
+                Log.w(TAG, "Primary cover letter model hit transient failure; falling back", e)
+                emit(CoverLetterGenerationState.Loading("Firebase AI · $FALLBACK_MODEL (failover)"))
+                streamFromModel(
+                    model = fallbackCoverLetterStudioModel,
+                    modelName = "Firebase AI · $FALLBACK_MODEL",
+                    timeoutMs = FALLBACK_TIMEOUT_MS,
+                ) { preview ->
+                    emit(CoverLetterGenerationState.Streaming("Firebase AI · $FALLBACK_MODEL", preview))
+                }
+            }
+
+            val draft = CoverLetterPromptBuilder.parseCoverLetterStudioJson(
+                jsonStr = rawJson,
+                lead = lead,
+                prefs = prefs,
+                modelUsed = usedModel,
+            )
+            emit(CoverLetterGenerationState.Success(draft))
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.e(TAG, "streamCoverLetterWithFirebaseAi timed out", e)
+            emit(
+                CoverLetterGenerationState.Error(
+                    message = "Firebase AI cover letter generation timed out. Check your connection and try again.",
+                    requiresFirebaseSetup = false,
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "streamCoverLetterWithFirebaseAi failed", e)
+            val needsSetup = CoverLetterPromptBuilder.isFirebaseSetupOrAppCheckError(e)
+            val friendly = if (needsSetup) {
+                "Firebase AI Logic / App Check could not authorize this request. Enable Firebase AI Logic in Firebase setup for this project and retry."
+            } else {
+                e.localizedMessage ?: "Firebase AI could not draft the cover letter."
+            }
+            emit(
+                CoverLetterGenerationState.Error(
+                    message = friendly,
+                    requiresFirebaseSetup = needsSetup,
+                )
+            )
         }
     }
 

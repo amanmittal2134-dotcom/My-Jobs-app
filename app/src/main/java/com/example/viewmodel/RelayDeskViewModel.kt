@@ -18,12 +18,18 @@ import com.example.data.BUILT_IN_FIREBASE_AI_ID
 import com.example.data.CampaignFormState
 import com.example.data.CampaignRun
 import com.example.data.CompanyContactCache
+import com.example.data.CoverLetterGenerationState
+import com.example.data.CoverLetterLength
+import com.example.data.CoverLetterSourceMode
+import com.example.data.CoverLetterStudioState
+import com.example.data.CoverLetterTone
 import com.example.data.CreditUsageSummary
 import com.example.data.EmailDiscoverySource
 import com.example.data.ExtraApiKeys
 import com.example.data.FirebaseHealthStatus
 import com.example.data.JobLead
 import com.example.data.JobSourcePlatform
+import com.example.data.KanbanStage
 import com.example.data.LeadStatus
 import com.example.data.LocalMailDraft
 import com.example.data.MailFolder
@@ -36,18 +42,22 @@ import com.example.data.TrainerAttachment
 import com.example.data.WorkspacePreferences
 import com.example.data.ZohoAuthMode
 import com.example.data.ZohoCredentials
+import com.example.data.ZohoInboxLiveStatus
 import com.example.data.ZohoRegion
 import com.example.data.toFriendlyMessage
 import com.example.engine.ApifyMcpClient
 import com.example.engine.ApifyNormalizer
 import com.example.engine.ApifyService
 import com.example.engine.ContactDiscoveryEngine
+import com.example.engine.CoverLetterPromptBuilder
+import com.example.engine.KanbanCsvExporter
 import com.example.engine.McpToolInfo
 import com.example.engine.PdfResumeExtractor
 import com.example.engine.RelayDeskAiService
 import com.example.engine.ZohoMailService
 import com.example.security.LocalSecretBundle
 import com.example.security.LocalSecretStore
+import com.example.security.NetworkSecurityValidator
 import com.example.security.VaultCrypto
 import com.example.security.VaultEnvelope
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -60,6 +70,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -217,6 +231,44 @@ class RelayDeskViewModel(
     private val _mailError = MutableStateFlow<String?>(null)
     val mailError: StateFlow<String?> = _mailError.asStateFlow()
 
+    private val _zohoAutoPollingEnabled = MutableStateFlow(true)
+    private val _lastInboxSyncMs = MutableStateFlow(0L)
+
+    val zohoInboxLiveStatus: StateFlow<ZohoInboxLiveStatus> = combine(
+        secretBundle,
+        _inboxMessages,
+        leads,
+        _isMailLoading,
+        _mailError,
+        _zohoAutoPollingEnabled,
+        _lastInboxSyncMs,
+    ) { values ->
+        val bundle = values[0] as LocalSecretBundle
+        @Suppress("UNCHECKED_CAST")
+        val inbox = values[1] as List<MailMessage>
+        @Suppress("UNCHECKED_CAST")
+        val currentLeads = values[2] as List<JobLead>
+        val syncing = values[3] as Boolean
+        val error = values[4] as String?
+        val polling = values[5] as Boolean
+        val lastSync = values[6] as Long
+
+        ZohoInboxLiveStatus(
+            connected = bundle.zohoCredentials.isReadyToSend,
+            accountEmail = bundle.zohoCredentials.accountEmail,
+            isSyncing = syncing,
+            autoPollingEnabled = polling,
+            lastSyncedAtMs = lastSync,
+            unreadInboxCount = inbox.count { it.unread },
+            unreadRecruiterReplies = zohoMailService.findUnreadRecruiterReplies(inbox, currentLeads),
+            errorMessage = error,
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = ZohoInboxLiveStatus(),
+    )
+
     private val _banner = MutableStateFlow<BannerMessage?>(null)
     val banner: StateFlow<BannerMessage?> = _banner.asStateFlow()
 
@@ -240,6 +292,12 @@ class RelayDeskViewModel(
 
     private val _testingAiProviderId = MutableStateFlow<String?>(null)
     val testingAiProviderId: StateFlow<String?> = _testingAiProviderId.asStateFlow()
+
+    private val _fetchedProviderModels = MutableStateFlow<List<String>>(emptyList())
+    val fetchedProviderModels: StateFlow<List<String>> = _fetchedProviderModels.asStateFlow()
+
+    private val _isFetchingModels = MutableStateFlow(false)
+    val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
 
     private val _playgroundOutput = MutableStateFlow("")
     val playgroundOutput: StateFlow<String> = _playgroundOutput.asStateFlow()
@@ -288,10 +346,81 @@ class RelayDeskViewModel(
     private val _mcpLastToolName = MutableStateFlow("")
     val mcpLastToolName: StateFlow<String> = _mcpLastToolName.asStateFlow()
 
+    private val _coverLetterStudioState = MutableStateFlow(CoverLetterStudioState())
+    val coverLetterStudioState: StateFlow<CoverLetterStudioState> = _coverLetterStudioState.asStateFlow()
+
     private var queueJob: Job? = null
+    private var coverLetterJob: Job? = null
 
     init {
         testFirebaseConnection(silent = true)
+        startRealtimeZohoInboxWatcher()
+    }
+
+    private fun startRealtimeZohoInboxWatcher() {
+        viewModelScope.launch {
+            combine(
+                secretBundle.map { it.zohoCredentials.isReadyToSend }.distinctUntilChanged(),
+                _zohoAutoPollingEnabled,
+            ) { ready, autoPoll -> ready to autoPoll }
+                .distinctUntilChanged()
+                .collectLatest { (ready, autoPoll) ->
+                    if (!ready) return@collectLatest
+                    refreshZohoInboxSilentAndMatchReplies()
+                    if (!autoPoll) return@collectLatest
+                    while (true) {
+                        delay(ZOHO_REALTIME_POLL_INTERVAL_MS)
+                        refreshZohoInboxSilentAndMatchReplies()
+                    }
+                }
+        }
+    }
+
+    fun toggleZohoAutoPolling() {
+        val next = !_zohoAutoPollingEnabled.value
+        _zohoAutoPollingEnabled.value = next
+        postInfo(
+            if (next) "Real-time Zoho Mail inbox watcher resumed (30s sync)."
+            else "Real-time Zoho Mail inbox watcher paused."
+        )
+    }
+
+    private suspend fun refreshZohoInboxSilentAndMatchReplies() {
+        if (_isMailLoading.value) return
+        val creds = secretStore.getBundle().zohoCredentials
+        if (!creds.isReadyToSend) return
+
+        _isMailLoading.value = true
+        val starred = _starredMessageIds.value
+        zohoMailService.fetchMessages(
+            creds = creds,
+            sentFolder = false,
+            onCredentialsUpdated = { saveZohoCredentials(it) },
+        ).onSuccess { msgs ->
+            _mailError.value = null
+            _lastInboxSyncMs.value = System.currentTimeMillis()
+            _inboxMessages.value = msgs.map { it.copy(starred = it.messageId in starred) }
+            val matches = zohoMailService.detectRepliesAndBounces(msgs, leads.value)
+            matches.forEach { m ->
+                val matchedLead = leads.value.firstOrNull { it.id == m.leadId }
+                val nextHistory = KanbanCsvExporter.appendHistory(
+                    existing = matchedLead?.stageHistory.orEmpty(),
+                    stage = KanbanStage.fromLeadStatus(m.newStatus),
+                    status = m.newStatus,
+                    detail = m.reason,
+                )
+                repository.updateLeadFields(
+                    m.leadId,
+                    mapOf(
+                        "status" to m.newStatus.name,
+                        "stageHistory" to nextHistory,
+                    )
+                )
+            }
+        }.onFailure { err ->
+            _mailError.value = err.toFriendlyMessage("Could not sync Zoho Mail inbox.")
+        }
+        _isMailLoading.value = false
     }
 
     fun testFirebaseConnection(silent: Boolean = false) {
@@ -340,6 +469,10 @@ class RelayDeskViewModel(
 
     private fun postError(msg: String) {
         _banner.value = BannerMessage.Error(msg)
+    }
+
+    fun notifyCsvExportResult(success: Boolean, message: String) {
+        if (success) postSuccess(message) else postError(message)
     }
 
     // --- PREFERENCES & APPEARANCE ---
@@ -773,11 +906,18 @@ class RelayDeskViewModel(
                 var updatedCount = 0
                 enriched.leads.forEach { lead ->
                     if (lead.id.isNotBlank() && (lead.contactEmail.isNotBlank() || lead.careerUrl.isNotBlank())) {
+                        val nextHistory = KanbanCsvExporter.appendHistory(
+                            existing = lead.stageHistory,
+                            stage = lead.kanbanStage,
+                            status = lead.statusEnum,
+                            detail = if (lead.contactEmail.isNotBlank()) "Email found: ${lead.contactEmail}" else "Career link found",
+                        )
                         val fields = mutableMapOf<String, Any>(
                             "contactEmail" to lead.contactEmail,
                             "careerUrl" to lead.careerUrl,
                             "emailSource" to lead.emailSource,
                             "status" to lead.status,
+                            "stageHistory" to nextHistory,
                         )
                         repository.updateLeadFields(lead.id, fields)
                         updatedCount++
@@ -820,16 +960,42 @@ class RelayDeskViewModel(
     }
 
     fun skipLead(leadId: String) {
+        val existingLead = leads.value.firstOrNull { it.id == leadId }
+        val nextHistory = KanbanCsvExporter.appendHistory(
+            existing = existingLead?.stageHistory.orEmpty(),
+            stage = KanbanStage.CLOSED,
+            status = LeadStatus.SKIPPED,
+            detail = "Skipped role",
+        )
         viewModelScope.launch {
-            repository.updateLeadFields(leadId, mapOf("status" to LeadStatus.SKIPPED.name))
+            repository.updateLeadFields(
+                leadId,
+                mapOf(
+                    "status" to LeadStatus.SKIPPED.name,
+                    "stageHistory" to nextHistory,
+                )
+            )
                 .onFailure { postError(it.toFriendlyMessage("Could not skip lead.")) }
         }
     }
 
     fun toggleManualApplied(lead: JobLead) {
         val next = if (lead.statusEnum == LeadStatus.APPLIED_MANUAL) LeadStatus.CAREER_PAGE else LeadStatus.APPLIED_MANUAL
+        val detail = if (next == LeadStatus.APPLIED_MANUAL) "Marked applied manually" else "Moved back to prospects"
+        val nextHistory = KanbanCsvExporter.appendHistory(
+            existing = lead.stageHistory,
+            stage = KanbanStage.fromLeadStatus(next),
+            status = next,
+            detail = detail,
+        )
         viewModelScope.launch {
-            repository.updateLeadFields(lead.id, mapOf("status" to next.name))
+            repository.updateLeadFields(
+                lead.id,
+                mapOf(
+                    "status" to next.name,
+                    "stageHistory" to nextHistory,
+                )
+            )
                 .onSuccess {
                     if (next == LeadStatus.APPLIED_MANUAL && lead.normalizedCompany.isNotBlank()) {
                         repository.upsertCompanyCache(
@@ -843,6 +1009,87 @@ class RelayDeskViewModel(
                     }
                 }
                 .onFailure { postError(it.toFriendlyMessage("Could not update application status.")) }
+        }
+    }
+
+    fun moveLeadToKanbanStage(
+        lead: JobLead,
+        targetStage: KanbanStage,
+        notesOverride: String? = null,
+    ) {
+        if (lead.id.isBlank()) return
+        val targetStatus = when (targetStage) {
+            KanbanStage.PROSPECTS -> when {
+                lead.contactEmail.isNotBlank() -> LeadStatus.READY
+                lead.bestExternalLink.isNotBlank() -> LeadStatus.CAREER_PAGE
+                else -> LeadStatus.NO_EMAIL
+            }
+            KanbanStage.APPLIED ->
+                if (lead.sentMessageId.isNotBlank()) LeadStatus.SENT else LeadStatus.APPLIED_MANUAL
+            KanbanStage.INTERVIEWING -> LeadStatus.INTERVIEWING
+            KanbanStage.OFFER -> LeadStatus.OFFER
+            KanbanStage.CLOSED -> LeadStatus.REJECTED
+        }
+        val trimmedNote = notesOverride?.trim()?.take(1000)
+        val historyDetail = if (!trimmedNote.isNullOrBlank()) "Moved stage — $trimmedNote" else "Moved stage"
+        val nextHistory = KanbanCsvExporter.appendHistory(
+            existing = lead.stageHistory,
+            stage = targetStage,
+            status = targetStatus,
+            detail = historyDetail,
+        )
+        val fields = buildMap<String, Any> {
+            put("status", targetStatus.name)
+            put("stageHistory", nextHistory)
+            if (trimmedNote != null) {
+                put("stageNotes", trimmedNote)
+            }
+        }
+        val wasNotYetApplied = lead.kanbanStage == KanbanStage.PROSPECTS || lead.kanbanStage == KanbanStage.CLOSED
+        val movingToActiveApplication = targetStage in setOf(KanbanStage.APPLIED, KanbanStage.INTERVIEWING, KanbanStage.OFFER)
+
+        viewModelScope.launch {
+            repository.updateLeadFields(lead.id, fields)
+                .onSuccess {
+                    if (wasNotYetApplied && movingToActiveApplication && lead.normalizedCompany.isNotBlank()) {
+                        repository.upsertCompanyCache(
+                            companyName = lead.companyName,
+                            normalizedCompany = lead.normalizedCompany,
+                            contactEmail = lead.contactEmail,
+                            careerUrl = lead.careerUrl,
+                            emailSource = lead.emailSourceEnum,
+                            incrementEmailed = true,
+                        )
+                    }
+                    val label = lead.companyName.ifBlank { lead.jobTitle.ifBlank { "Application" } }
+                    postSuccess("Moved $label to ${targetStage.title}.")
+                }
+                .onFailure { postError(it.toFriendlyMessage("Could not move application stage.")) }
+        }
+    }
+
+    fun updateLeadStageNotes(leadId: String, notes: String) {
+        if (leadId.isBlank()) return
+        val trimmed = notes.trim().take(1000)
+        val existingLead = leads.value.firstOrNull { it.id == leadId }
+        val fields = buildMap<String, Any> {
+            put("stageNotes", trimmed)
+            if (existingLead != null && trimmed.isNotBlank()) {
+                put(
+                    "stageHistory",
+                    KanbanCsvExporter.appendHistory(
+                        existing = existingLead.stageHistory,
+                        stage = existingLead.kanbanStage,
+                        status = existingLead.statusEnum,
+                        detail = "Note: $trimmed",
+                    )
+                )
+            }
+        }
+        viewModelScope.launch {
+            repository.updateLeadFields(leadId, fields)
+                .onSuccess { postSuccess("Saved pipeline note.") }
+                .onFailure { postError(it.toFriendlyMessage("Could not save note.")) }
         }
     }
 
@@ -881,6 +1128,342 @@ class RelayDeskViewModel(
                     postError(err.toFriendlyMessage("Could not generate tailored email."))
                 }
             _isAiBusy.value = false
+        }
+    }
+
+    // --- AI COVER LETTER STUDIO (POWERED BY FIREBASE AI) ---
+
+    fun openCoverLetterGenerator(lead: JobLead? = null) {
+        val allLeads = leads.value
+        val target = lead
+            ?: allLeads.firstOrNull { it.statusEnum == LeadStatus.READY && it.jobDescription.isNotBlank() }
+            ?: allLeads.firstOrNull { it.jobDescription.isNotBlank() }
+            ?: allLeads.firstOrNull()
+        val hasDefaultResume = getDefaultResume() != null
+        val initialMode = if (target != null) {
+            CoverLetterSourceMode.SCRAPED_LEAD
+        } else {
+            CoverLetterSourceMode.CUSTOM_JD
+        }
+        _coverLetterStudioState.update { current ->
+            current.copy(
+                isOpen = true,
+                sourceMode = initialMode,
+                selectedLeadId = target?.id.orEmpty(),
+                recipientEmail = target?.contactEmail.orEmpty(),
+                draftSubject = target?.draftSubject.orEmpty(),
+                draftBody = target?.draftBody.orEmpty(),
+                matchedHighlights = emptyList(),
+                openingHook = "",
+                modelUsed = "",
+                attachResumePdf = hasDefaultResume,
+                generationState = CoverLetterGenerationState.Idle,
+            )
+        }
+    }
+
+    fun closeCoverLetterGenerator() {
+        coverLetterJob?.cancel()
+        _coverLetterStudioState.update {
+            it.copy(
+                isOpen = false,
+                generationState = if (it.generationState is CoverLetterGenerationState.Loading ||
+                    it.generationState is CoverLetterGenerationState.Streaming
+                ) {
+                    CoverLetterGenerationState.Idle
+                } else {
+                    it.generationState
+                },
+            )
+        }
+    }
+
+    fun setCoverLetterSourceMode(mode: CoverLetterSourceMode) {
+        coverLetterJob?.cancel()
+        _coverLetterStudioState.update { current ->
+            current.copy(
+                sourceMode = mode,
+                generationState = CoverLetterGenerationState.Idle,
+            )
+        }
+    }
+
+    fun copyLeadToCustomCoverLetterJd(lead: JobLead) {
+        coverLetterJob?.cancel()
+        _coverLetterStudioState.update { current ->
+            current.copy(
+                sourceMode = CoverLetterSourceMode.CUSTOM_JD,
+                customJobTitle = lead.jobTitle,
+                customCompanyName = lead.companyName,
+                customContactName = lead.contactName,
+                customLocation = lead.location,
+                customJobDescription = lead.jobDescription,
+                recipientEmail = lead.contactEmail.ifBlank { current.recipientEmail },
+                generationState = CoverLetterGenerationState.Idle,
+            )
+        }
+    }
+
+    fun updateCoverLetterCustomJob(
+        jobTitle: String? = null,
+        companyName: String? = null,
+        contactName: String? = null,
+        location: String? = null,
+        jobDescription: String? = null,
+    ) {
+        _coverLetterStudioState.update { current ->
+            current.copy(
+                customJobTitle = jobTitle ?: current.customJobTitle,
+                customCompanyName = companyName ?: current.customCompanyName,
+                customContactName = contactName ?: current.customContactName,
+                customLocation = location ?: current.customLocation,
+                customJobDescription = jobDescription ?: current.customJobDescription,
+            )
+        }
+    }
+
+    fun selectCoverLetterLead(lead: JobLead) {
+        coverLetterJob?.cancel()
+        _coverLetterStudioState.update { current ->
+            current.copy(
+                sourceMode = CoverLetterSourceMode.SCRAPED_LEAD,
+                selectedLeadId = lead.id,
+                recipientEmail = lead.contactEmail,
+                draftSubject = lead.draftSubject,
+                draftBody = lead.draftBody,
+                matchedHighlights = emptyList(),
+                openingHook = "",
+                modelUsed = "",
+                generationState = CoverLetterGenerationState.Idle,
+            )
+        }
+    }
+
+    fun updateCoverLetterConfig(
+        tone: CoverLetterTone? = null,
+        length: CoverLetterLength? = null,
+        customFocusPrompt: String? = null,
+        includeResumeContext: Boolean? = null,
+        includePortfolioLinks: Boolean? = null,
+        attachResumePdf: Boolean? = null,
+    ) {
+        _coverLetterStudioState.update { current ->
+            current.copy(
+                tone = tone ?: current.tone,
+                length = length ?: current.length,
+                customFocusPrompt = customFocusPrompt ?: current.customFocusPrompt,
+                includeResumeContext = includeResumeContext ?: current.includeResumeContext,
+                includePortfolioLinks = includePortfolioLinks ?: current.includePortfolioLinks,
+                attachResumePdf = attachResumePdf ?: current.attachResumePdf,
+            )
+        }
+    }
+
+    fun updateCoverLetterDraftText(
+        recipientEmail: String? = null,
+        subject: String? = null,
+        body: String? = null,
+    ) {
+        _coverLetterStudioState.update { current ->
+            current.copy(
+                recipientEmail = recipientEmail ?: current.recipientEmail,
+                draftSubject = subject ?: current.draftSubject,
+                draftBody = body ?: current.draftBody,
+            )
+        }
+    }
+
+    fun generateCoverLetterWithFirebaseAi() {
+        val snapshot = _coverLetterStudioState.value
+        val isCustomMode = snapshot.sourceMode == CoverLetterSourceMode.CUSTOM_JD
+        val targetLead: JobLead? = if (isCustomMode) {
+            if (snapshot.customJobDescription.isBlank() && snapshot.customJobTitle.isBlank()) {
+                null
+            } else {
+                CoverLetterPromptBuilder.buildCustomJobLead(
+                    jobTitle = snapshot.customJobTitle,
+                    companyName = snapshot.customCompanyName,
+                    contactName = snapshot.customContactName,
+                    location = snapshot.customLocation,
+                    recipientEmail = snapshot.recipientEmail,
+                    jobDescription = snapshot.customJobDescription,
+                    draftSubject = snapshot.draftSubject,
+                    draftBody = snapshot.draftBody,
+                )
+            }
+        } else {
+            leads.value.firstOrNull { it.id == snapshot.selectedLeadId }
+                ?: leads.value.firstOrNull()
+        }
+
+        if (targetLead == null) {
+            val errorMsg = if (isCustomMode) {
+                "Paste a job description or enter a target role title so Firebase AI can tailor your cover letter."
+            } else {
+                "No scraped lead selected. Switch to 'Paste Job Description' or scrape jobs first."
+            }
+            _coverLetterStudioState.update {
+                it.copy(generationState = CoverLetterGenerationState.Error(message = errorMsg))
+            }
+            return
+        }
+
+        coverLetterJob?.cancel()
+        coverLetterJob = viewModelScope.launch {
+            aiService.streamCoverLetterWithFirebaseAi(
+                lead = targetLead,
+                tone = snapshot.tone,
+                length = snapshot.length,
+                customFocusPrompt = snapshot.customFocusPrompt,
+                includeResumeContext = snapshot.includeResumeContext,
+                includePortfolioLinks = snapshot.includePortfolioLinks,
+                resume = getDefaultResume(),
+                prefs = preferences.value,
+                training = aiTrainingProfile.value,
+                isCustomJobDescription = isCustomMode,
+            ).collect { state ->
+                when (state) {
+                    is CoverLetterGenerationState.Success -> {
+                        val draft = state.draft
+                        _coverLetterStudioState.update {
+                            it.copy(
+                                selectedLeadId = if (isCustomMode) it.selectedLeadId else targetLead.id,
+                                draftSubject = draft.subject,
+                                draftBody = draft.body,
+                                matchedHighlights = draft.matchedHighlights,
+                                openingHook = draft.openingHook,
+                                modelUsed = draft.modelUsed,
+                                generationState = state,
+                            )
+                        }
+                        if (!isCustomMode && targetLead.id.isNotBlank()) {
+                            repository.updateLeadFields(
+                                targetLead.id,
+                                mapOf(
+                                    "draftSubject" to draft.subject.take(300),
+                                    "draftBody" to draft.body.take(15_000),
+                                )
+                            )
+                        }
+                    }
+                    else -> {
+                        _coverLetterStudioState.update { it.copy(generationState = state) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun saveCoverLetterDraftToLead() {
+        val snapshot = _coverLetterStudioState.value
+        if (snapshot.draftSubject.isBlank() && snapshot.draftBody.isBlank()) {
+            postError("Generate or write a cover letter draft before saving.")
+            return
+        }
+        viewModelScope.launch {
+            _coverLetterStudioState.update { it.copy(isSavingDraft = true) }
+            if (snapshot.sourceMode == CoverLetterSourceMode.CUSTOM_JD) {
+                val newLead = CoverLetterPromptBuilder.buildCustomJobLead(
+                    jobTitle = snapshot.customJobTitle,
+                    companyName = snapshot.customCompanyName,
+                    contactName = snapshot.customContactName,
+                    location = snapshot.customLocation,
+                    recipientEmail = snapshot.recipientEmail,
+                    jobDescription = snapshot.customJobDescription,
+                    draftSubject = snapshot.draftSubject.take(300),
+                    draftBody = snapshot.draftBody.take(15_000),
+                ).copy(
+                    status = LeadStatus.READY.name,
+                    aiMatchScore = if (snapshot.matchedHighlights.isNotEmpty()) 88 else 75,
+                    stageNotes = snapshot.openingHook.take(300),
+                )
+                repository.addLead(newLead)
+                    .onSuccess { createdId ->
+                        _coverLetterStudioState.update {
+                            it.copy(
+                                selectedLeadId = createdId,
+                                sourceMode = CoverLetterSourceMode.SCRAPED_LEAD,
+                            )
+                        }
+                        postSuccess("Saved custom job & tailored cover letter to Leads.")
+                    }
+                    .onFailure { err ->
+                        postError(err.toFriendlyMessage("Could not save custom job lead."))
+                    }
+            } else {
+                val leadId = snapshot.selectedLeadId
+                if (leadId.isBlank()) {
+                    postInfo("Select a scraped lead or switch to Paste Job Description to save.")
+                } else {
+                    repository.updateLeadFields(
+                        leadId,
+                        mapOf(
+                            "draftSubject" to snapshot.draftSubject.take(300),
+                            "draftBody" to snapshot.draftBody.take(15_000),
+                        )
+                    ).onSuccess {
+                        postSuccess("Saved AI cover letter draft to lead.")
+                    }.onFailure { err ->
+                        postError(err.toFriendlyMessage("Could not save cover letter draft."))
+                    }
+                }
+            }
+            _coverLetterStudioState.update { it.copy(isSavingDraft = false) }
+        }
+    }
+
+    fun sendCoverLetterViaZoho(onSent: () -> Unit = {}) {
+        val snapshot = _coverLetterStudioState.value
+        val lead = if (snapshot.sourceMode == CoverLetterSourceMode.SCRAPED_LEAD) {
+            leads.value.firstOrNull { it.id == snapshot.selectedLeadId }
+        } else {
+            null
+        }
+        val toEmail = snapshot.recipientEmail.trim()
+        if (toEmail.isBlank()) {
+            postError("Enter a recruiter recipient email address before sending.")
+            return
+        }
+        if (snapshot.draftSubject.isBlank() || snapshot.draftBody.isBlank()) {
+            postError("Generate or enter both subject and cover letter body before sending.")
+            return
+        }
+        viewModelScope.launch {
+            _coverLetterStudioState.update { it.copy(isSendingEmail = true) }
+            val res = if (lead != null) {
+                performSendForLead(
+                    lead = lead,
+                    toEmail = toEmail,
+                    subject = snapshot.draftSubject,
+                    body = snapshot.draftBody,
+                    attachDefaultResume = snapshot.attachResumePdf,
+                )
+            } else {
+                val creds = secretStore.getBundle().zohoCredentials
+                if (!creds.isReadyToSend) {
+                    Result.failure(IllegalStateException("Connect Zoho Mail (OAuth2 or SMTP/IMAP) in Settings before sending."))
+                } else {
+                    val resume = if (snapshot.attachResumePdf) getDefaultResume() else null
+                    val pdfBytes = resume?.let { PdfResumeExtractor.getResumeBytes(appContext, it.fileName, it.pdfBase64) }
+                    zohoMailService.sendEmail(
+                        creds = creds,
+                        toEmail = toEmail,
+                        subject = snapshot.draftSubject,
+                        bodyText = snapshot.draftBody,
+                        attachmentFileName = resume?.fileName,
+                        attachmentPdfBytes = pdfBytes,
+                        onCredentialsUpdated = { updated -> saveZohoCredentials(updated) },
+                    )
+                }
+            }
+            res.onSuccess {
+                postSuccess("Sent tailored outreach to ${lead?.companyName?.ifBlank { toEmail } ?: toEmail}.")
+                _coverLetterStudioState.update { it.copy(isSendingEmail = false, isOpen = false) }
+                onSent()
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Failed to send cover letter via Zoho Mail."))
+                _coverLetterStudioState.update { it.copy(isSendingEmail = false) }
+            }
         }
     }
 
@@ -930,6 +1513,12 @@ class RelayDeskViewModel(
 
         return sendResult.onSuccess { msgId ->
             if (lead.id.isNotBlank()) {
+                val nextHistory = KanbanCsvExporter.appendHistory(
+                    existing = lead.stageHistory,
+                    stage = KanbanStage.APPLIED,
+                    status = LeadStatus.SENT,
+                    detail = "Email sent to ${toEmail.trim()}",
+                )
                 repository.updateLeadFields(
                     lead.id,
                     mapOf(
@@ -938,6 +1527,7 @@ class RelayDeskViewModel(
                         "draftBody" to body.take(15_000),
                         "sentMessageId" to msgId.take(300),
                         "status" to LeadStatus.SENT.name,
+                        "stageHistory" to nextHistory,
                     )
                 )
             }
@@ -1106,6 +1696,7 @@ class RelayDeskViewModel(
             )
             inboxRes.onSuccess { msgs ->
                 _inboxMessages.value = msgs.map { it.copy(starred = it.messageId in starred) }
+                _lastInboxSyncMs.value = System.currentTimeMillis()
             }.onFailure { err ->
                 _mailError.value = err.toFriendlyMessage("Could not load Zoho Inbox.")
             }
@@ -1139,7 +1730,10 @@ class RelayDeskViewModel(
                 onCredentialsUpdated = { saveZohoCredentials(it) },
             ).onSuccess { msgs ->
                 val mapped = msgs.map { it.copy(starred = it.messageId in starred) }
-                if (sentFolder) _sentMessages.value = mapped else _inboxMessages.value = mapped
+                if (sentFolder) _sentMessages.value = mapped else {
+                    _inboxMessages.value = mapped
+                    _lastInboxSyncMs.value = System.currentTimeMillis()
+                }
             }.onFailure { err ->
                 _mailError.value = err.toFriendlyMessage("Could not load Zoho mailbox.")
             }
@@ -1253,10 +1847,24 @@ class RelayDeskViewModel(
                 onCredentialsUpdated = { saveZohoCredentials(it) },
             )
             res.onSuccess { msgs ->
+                _lastInboxSyncMs.value = System.currentTimeMillis()
                 _inboxMessages.value = msgs.map { it.copy(starred = it.messageId in starred) }
                 val matches = zohoMailService.detectRepliesAndBounces(msgs, leads.value)
                 matches.forEach { m ->
-                    repository.updateLeadFields(m.leadId, mapOf("status" to m.newStatus.name))
+                    val matchedLead = leads.value.firstOrNull { it.id == m.leadId }
+                    val nextHistory = KanbanCsvExporter.appendHistory(
+                        existing = matchedLead?.stageHistory.orEmpty(),
+                        stage = KanbanStage.fromLeadStatus(m.newStatus),
+                        status = m.newStatus,
+                        detail = m.reason,
+                    )
+                    repository.updateLeadFields(
+                        m.leadId,
+                        mapOf(
+                            "status" to m.newStatus.name,
+                            "stageHistory" to nextHistory,
+                        )
+                    )
                 }
                 if (matches.isEmpty()) {
                     postInfo("Synced ${msgs.size} inbox threads — no new recruiter replies or bounces matched.")
@@ -1813,6 +2421,14 @@ class RelayDeskViewModel(
             postError("Paste a valid API key for ${providerType.label}.")
             return
         }
+        val normalizedModel = NetworkSecurityValidator.normalizeModelIdentifier(
+            rawModel = modelName.ifBlank { providerType.defaultModel },
+            providerType = providerType.name,
+        )
+        val validatedModel = NetworkSecurityValidator.validateModelIdentifier(normalizedModel).getOrElse { err ->
+            postError(err.localizedMessage ?: "Invalid AI model name.")
+            return
+        }
         viewModelScope.launch {
             val newId = "ai_${UUID.randomUUID().toString().replace("-", "").take(10)}"
             var createdLabel = label.trim()
@@ -1824,16 +2440,91 @@ class RelayDeskViewModel(
                     label = finalLabel,
                     providerType = providerType.name,
                     apiKey = cleanedKey,
-                    modelName = modelName.trim().ifBlank { providerType.defaultModel },
+                    modelName = validatedModel,
                     baseUrl = baseUrl.trim().ifBlank { providerType.defaultBaseUrl },
                     systemPersona = systemPersona.trim(),
                     enabled = true,
                 )
                 bundle.copy(aiProviders = bundle.aiProviders + profile)
             }
-            postSuccess("Encrypted & saved $createdLabel. Testing live connection...")
+            postSuccess("Encrypted & saved $createdLabel ($validatedModel). Testing live connection...")
             testAiProvider(newId)
         }
+    }
+
+    fun updateAiProvider(
+        providerId: String,
+        label: String,
+        modelName: String,
+        baseUrl: String,
+        systemPersona: String,
+    ) {
+        val existing = secretBundle.value.aiProviders.firstOrNull { it.id == providerId } ?: run {
+            postError("AI provider not found.")
+            return
+        }
+        val type = existing.typeEnum
+        val normalizedModel = NetworkSecurityValidator.normalizeModelIdentifier(
+            rawModel = modelName.ifBlank { type.defaultModel },
+            providerType = type.name,
+        )
+        val validatedModel = NetworkSecurityValidator.validateModelIdentifier(normalizedModel).getOrElse { err ->
+            postError(err.localizedMessage ?: "Invalid AI model name.")
+            return
+        }
+        viewModelScope.launch {
+            val finalLabel = label.trim().ifBlank { existing.label }
+            val finalBaseUrl = baseUrl.trim().ifBlank { type.defaultBaseUrl }
+            secretStore.updateBundle { bundle ->
+                val updated = bundle.aiProviders.map { p ->
+                    if (p.id == providerId) {
+                        p.copy(
+                            label = finalLabel,
+                            modelName = validatedModel,
+                            baseUrl = finalBaseUrl,
+                            systemPersona = systemPersona.trim(),
+                            lastVerifiedText = "",
+                        )
+                    } else p
+                }
+                bundle.copy(aiProviders = updated)
+            }
+            postSuccess("Updated $finalLabel ($validatedModel). Testing connection...")
+            testAiProvider(providerId)
+        }
+    }
+
+    fun fetchModelsForProvider(
+        type: AiProviderType,
+        rawApiKey: String,
+        rawBaseUrl: String = "",
+    ) {
+        val cleanedKey = ApifyNormalizer.cleanToken(rawApiKey).ifBlank {
+            secretBundle.value.aiProviders
+                .firstOrNull { it.typeEnum == type && it.apiKey.isNotBlank() }
+                ?.apiKey
+                .orEmpty()
+        }
+        if (cleanedKey.isBlank()) {
+            postError("Paste your ${type.label} API key first to fetch live models.")
+            return
+        }
+        viewModelScope.launch {
+            _isFetchingModels.value = true
+            aiService.fetchAvailableModels(type, cleanedKey, rawBaseUrl)
+                .onSuccess { models ->
+                    _fetchedProviderModels.value = models
+                    postSuccess("Loaded ${models.size} live models for ${type.label}. Tap any chip to select.")
+                }
+                .onFailure { err ->
+                    postError(err.toFriendlyMessage("Could not fetch models for ${type.label}."))
+                }
+            _isFetchingModels.value = false
+        }
+    }
+
+    fun clearFetchedProviderModels() {
+        _fetchedProviderModels.value = emptyList()
     }
 
     fun toggleAiProviderEnabled(providerId: String, enabled: Boolean) {
@@ -2421,11 +3112,13 @@ class RelayDeskViewModel(
     override fun onCleared() {
         super.onCleared()
         queueJob?.cancel()
+        coverLetterJob?.cancel()
     }
 
     private companion object {
         const val TAG = "RelayDeskVM"
         const val STOP_TIMEOUT_MS = 5_000L
+        const val ZOHO_REALTIME_POLL_INTERVAL_MS = 30_000L
         const val MAX_TRAINER_ATTACHMENT_BYTES = 15 * 1024 * 1024
     }
 }

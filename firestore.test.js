@@ -319,6 +319,39 @@ test("Verified owner: leads, company_cache, resumes, and campaigns full Kotlin-a
     })
   );
 
+  // Kanban stage transitions, stageNotes, & stageHistory updates
+  await assertSucceeds(
+    leadRef.update({
+      status: "INTERVIEWING",
+      stageNotes: "Round 2 design review scheduled Thursday 3 PM",
+      stageHistory: [
+        "1765615200000|Prospects|READY|Captured",
+        "1765618800000|Applied|SENT|Email sent via Zoho",
+        "1765622400000|Interviewing|INTERVIEWING|Round 2 design review scheduled Thursday 3 PM",
+      ],
+      updatedAt: updated,
+    })
+  );
+  await assertSucceeds(
+    leadRef.update({
+      status: "OFFER",
+      stageNotes: "Offer letter received - 18 LPA",
+      updatedAt: updated,
+    })
+  );
+  await assertSucceeds(
+    leadRef.update({
+      status: "REJECTED",
+      updatedAt: updated,
+    })
+  );
+  await assertFails(
+    leadRef.update({
+      status: "HIRED_INVALID",
+      updatedAt: updated,
+    })
+  );
+
   // Company cache create & update
   const cacheRef = db.collection("users").doc(OWNER_UID).collection("company_cache").doc("acmedesign");
   await assertSucceeds(

@@ -123,12 +123,33 @@ object NetworkSecurityValidator {
     }
 
     /**
+     * Normalizes user-typed AI model inputs (e.g. `"Gemini 3.5 Flash Lite"` or `"models/gemini-2.5-flash"`)
+     * into canonical API model IDs (`"gemini-3.5-flash-lite"` / `"gemini-2.5-flash"`).
+     */
+    fun normalizeModelIdentifier(rawModel: String, providerType: String = ""): String {
+        var clean = rawModel.trim().trim('"', '\'', '`')
+        if (clean.isBlank()) return ""
+
+        if (providerType.equals("GEMINI_API", ignoreCase = true) ||
+            clean.startsWith("models/", ignoreCase = true)
+        ) {
+            clean = clean.removePrefix("models/").removePrefix("MODELS/").trim()
+        }
+
+        // Convert human display names with spaces (e.g. "Gemini 3.5 Flash Lite") to kebab-case API IDs
+        if (clean.any { it.isWhitespace() }) {
+            clean = clean.replace(Regex("""\s+"""), "-").lowercase()
+        }
+        return clean
+    }
+
+    /**
      * Validates an AI model name interpolated into an HTTPS endpoint path.
      */
     fun validateModelIdentifier(rawModel: String): Result<String> {
-        val clean = rawModel.trim()
+        val clean = normalizeModelIdentifier(rawModel)
         if (clean.isBlank() || clean.contains("..") || !SAFE_MODEL_REGEX.matches(clean)) {
-            return Result.failure(IllegalArgumentException("Invalid AI model name."))
+            return Result.failure(IllegalArgumentException("Invalid AI model name. Use an ID like gemini-2.5-flash (no spaces)."))
         }
         return Result.success(clean)
     }

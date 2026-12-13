@@ -42,11 +42,44 @@ enum class LeadStatus(val label: String) {
     SKIPPED("Skipped"),
     REPLIED("Replied"),
     BOUNCED("Bounced"),
-    APPLIED_MANUAL("Applied");
+    APPLIED_MANUAL("Applied"),
+    INTERVIEWING("Interviewing"),
+    OFFER("Offer"),
+    REJECTED("Rejected");
 
     companion object {
         fun fromRaw(raw: String?): LeadStatus =
             entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: NO_EMAIL
+    }
+}
+
+enum class KanbanStage(
+    val title: String,
+    val subtitle: String,
+    val defaultStatus: LeadStatus,
+) {
+    PROSPECTS("Prospects", "Ready & Saved", LeadStatus.READY),
+    APPLIED("Applied", "Sent & Manual", LeadStatus.APPLIED_MANUAL),
+    INTERVIEWING("Interviewing", "Replies & Rounds", LeadStatus.INTERVIEWING),
+    OFFER("Offer", "Offers Received", LeadStatus.OFFER),
+    CLOSED("Closed", "Rejected & Skipped", LeadStatus.REJECTED);
+
+    companion object {
+        fun fromLeadStatus(status: LeadStatus): KanbanStage = when (status) {
+            LeadStatus.READY,
+            LeadStatus.CAREER_PAGE,
+            LeadStatus.NO_EMAIL -> PROSPECTS
+            LeadStatus.SENT,
+            LeadStatus.APPLIED_MANUAL -> APPLIED
+            LeadStatus.REPLIED,
+            LeadStatus.INTERVIEWING -> INTERVIEWING
+            LeadStatus.OFFER -> OFFER
+            LeadStatus.REJECTED,
+            LeadStatus.SKIPPED,
+            LeadStatus.BOUNCED,
+            LeadStatus.FILTERED,
+            LeadStatus.DUPLICATE -> CLOSED
+        }
     }
 }
 
@@ -115,6 +148,17 @@ data class WorkspacePreferences(
     val fontStyle: String = "PLUS_JAKARTA_SANS",
     val fontScale: Double = 1.0,
     val compactDensity: Boolean = false,
+    val gradientMode: String = "NONE",
+    val gradientPresetKey: String = "OCEAN_INDIGO",
+    val gradientDirection: String = "DIAGONAL",
+    val gradientApplyBackdrop: Boolean = true,
+    val gradientApplyButtons: Boolean = true,
+    val customGradientStop1Hex: String = "#4F46E5",
+    val customGradientStop2Hex: String = "#06B6D4",
+    val customGradientStop3Hex: String = "#EC4899",
+    val customGradientUseTriple: Boolean = true,
+    val frostedGlassWidgets: Boolean = true,
+    val glassBlurIntensity: Double = 1.0,
     val dailyGoal: Int = 20,
     val cooldownMinutes: Int = 5,
     val defaultSortOrder: String = "TOP_MATCH",
@@ -172,6 +216,7 @@ data class JobLead(
     val normalizedCompany: String = "",
     val location: String = "",
     val experience: String = "",
+    val salaryText: String = "",
     val jobUrl: String = "",
     val contactName: String = "",
     val contactEmail: String = "",
@@ -188,12 +233,15 @@ data class JobLead(
     val draftBody: String = "",
     val sentMessageId: String = "",
     val apifyRunId: String = "",
+    val stageNotes: String = "",
+    val stageHistory: List<String> = emptyList(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
     val platformEnum: JobSourcePlatform get() = JobSourcePlatform.fromRaw(sourcePlatform)
     val emailSourceEnum: EmailDiscoverySource get() = EmailDiscoverySource.fromRaw(emailSource)
     val statusEnum: LeadStatus get() = LeadStatus.fromRaw(status)
+    val kanbanStage: KanbanStage get() = KanbanStage.fromLeadStatus(statusEnum)
     val bestExternalLink: String
         get() = applicationLink.ifBlank { careerUrl.ifBlank { jobUrl } }
 }
@@ -355,48 +403,72 @@ enum class AiProviderType(
     val defaultModel: String,
     val defaultBaseUrl: String,
     val freeTierNote: String,
+    val suggestedModels: List<String>,
 ) {
     GEMINI_API(
         label = "Google Gemini API",
         defaultModel = "gemini-2.5-flash",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
         freeTierNote = "Free tier available via Google AI Studio",
+        suggestedModels = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
+            "gemini-3.5-flash-lite",
+            "gemini-2.0-flash",
+        ),
     ),
     GROQ(
         label = "Groq (Ultra-Fast)",
         defaultModel = "llama-3.3-70b-versatile",
         defaultBaseUrl = "https://api.groq.com/openai/v1/chat/completions",
         freeTierNote = "Free developer tier with fast Llama/Mixtral models",
+        suggestedModels = listOf(
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "mixtral-8x7b-32768",
+            "qwen/qwen3-32b",
+        ),
     ),
     OPENROUTER(
         label = "OpenRouter",
         defaultModel = "google/gemini-2.0-flash-exp:free",
         defaultBaseUrl = "https://openrouter.ai/api/v1/chat/completions",
         freeTierNote = "Access 100+ models including :free community endpoints",
+        suggestedModels = listOf(
+            "google/gemini-2.0-flash-exp:free",
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "deepseek/deepseek-r1:free",
+            "anthropic/claude-3.5-sonnet",
+        ),
     ),
     OPENAI(
         label = "OpenAI",
         defaultModel = "gpt-4o-mini",
         defaultBaseUrl = "https://api.openai.com/v1/chat/completions",
         freeTierNote = "Pay-as-you-go GPT-4o / o3-mini models",
+        suggestedModels = listOf("gpt-4o-mini", "gpt-4o", "o3-mini", "gpt-4.1-mini"),
     ),
     ANTHROPIC(
         label = "Anthropic Claude",
         defaultModel = "claude-3-5-haiku-latest",
         defaultBaseUrl = "https://api.anthropic.com/v1/messages",
         freeTierNote = "Strong natural writing for cover letters & replies",
+        suggestedModels = listOf("claude-3-5-haiku-latest", "claude-3-7-sonnet-latest", "claude-sonnet-4-20250514"),
     ),
     DEEPSEEK(
         label = "DeepSeek",
         defaultModel = "deepseek-chat",
         defaultBaseUrl = "https://api.deepseek.com/chat/completions",
         freeTierNote = "Low-cost reasoning and writing models",
+        suggestedModels = listOf("deepseek-chat", "deepseek-reasoner"),
     ),
     CUSTOM_OPENAI(
         label = "Custom Endpoint",
         defaultModel = "llama3.2",
         defaultBaseUrl = "https://api.together.xyz/v1/chat/completions",
         freeTierNote = "Any OpenAI-compatible API (Mistral, Grok, Together, Ollama)",
+        suggestedModels = listOf("llama3.2", "mistral-large-latest", "grok-3-mini"),
     );
 
     companion object {
@@ -473,6 +545,30 @@ data class MailMessage(
     val hasAttachment: Boolean = false,
 )
 
+data class RecruiterReplyPreview(
+    val messageId: String,
+    val leadId: String = "",
+    val companyName: String = "",
+    val jobTitle: String = "",
+    val senderName: String = "",
+    val senderEmail: String = "",
+    val subject: String = "",
+    val snippet: String = "",
+    val receivedTimeMs: Long = 0L,
+    val directLeadMatch: Boolean = false,
+)
+
+data class ZohoInboxLiveStatus(
+    val connected: Boolean = false,
+    val accountEmail: String = "",
+    val isSyncing: Boolean = false,
+    val autoPollingEnabled: Boolean = true,
+    val lastSyncedAtMs: Long = 0L,
+    val unreadInboxCount: Int = 0,
+    val unreadRecruiterReplies: List<RecruiterReplyPreview> = emptyList(),
+    val errorMessage: String? = null,
+)
+
 data class LocalMailDraft(
     val id: String,
     val toAddress: String = "",
@@ -516,4 +612,86 @@ data class CreditUsageSummary(
     val careerPagesFound: Int = 0,
     val sourceLabel: String = "",
     val note: String = "",
+)
+
+// --- AI COVER LETTER GENERATOR MODELS ---
+
+enum class CoverLetterTone(val label: String, val guidance: String) {
+    CRISP_DIRECT(
+        label = "Crisp & Direct",
+        guidance = "Short, high-signal, zero corporate fluff; connect proof points to role needs fast."
+    ),
+    WARM_COLLABORATIVE(
+        label = "Warm & Friendly",
+        guidance = "Personable, collaborative, human voice showing genuine interest in the team."
+    ),
+    TECHNICAL_DEEP_DIVE(
+        label = "Technical Deep-Dive",
+        guidance = "Lead with concrete tools, architecture, metrics, and hands-on problem solving."
+    ),
+    STARTUP_BUILDER(
+        label = "Startup Builder",
+        guidance = "High ownership, product-minded, fast execution, comfortable wearing multiple hats."
+    ),
+    EXECUTIVE_POLISHED(
+        label = "Polished & Formal",
+        guidance = "Structured, refined business tone suited for enterprise or senior hiring managers."
+    ),
+}
+
+enum class CoverLetterLength(val label: String, val wordRange: String) {
+    SHORT_COLD("Short Cold Email", "85–125 words"),
+    STANDARD("Tailored Outreach", "130–185 words"),
+    DETAILED("Full Cover Letter", "220–300 words"),
+}
+
+data class TailoredCoverLetterDraft(
+    val subject: String,
+    val body: String,
+    val matchedHighlights: List<String> = emptyList(),
+    val openingHook: String = "",
+    val modelUsed: String = "",
+    val generatedAtMs: Long = System.currentTimeMillis(),
+)
+
+sealed interface CoverLetterGenerationState {
+    data object Idle : CoverLetterGenerationState
+    data class Loading(val modelName: String) : CoverLetterGenerationState
+    data class Streaming(val modelName: String, val partialPreview: String) : CoverLetterGenerationState
+    data class Success(val draft: TailoredCoverLetterDraft) : CoverLetterGenerationState
+    data class Error(
+        val message: String,
+        val requiresFirebaseSetup: Boolean = false,
+    ) : CoverLetterGenerationState
+}
+
+enum class CoverLetterSourceMode(val label: String) {
+    SCRAPED_LEAD("Scraped Lead"),
+    CUSTOM_JD("Paste Job Description"),
+}
+
+data class CoverLetterStudioState(
+    val isOpen: Boolean = false,
+    val sourceMode: CoverLetterSourceMode = CoverLetterSourceMode.SCRAPED_LEAD,
+    val selectedLeadId: String = "",
+    val customJobTitle: String = "",
+    val customCompanyName: String = "",
+    val customContactName: String = "",
+    val customLocation: String = "",
+    val customJobDescription: String = "",
+    val tone: CoverLetterTone = CoverLetterTone.CRISP_DIRECT,
+    val length: CoverLetterLength = CoverLetterLength.STANDARD,
+    val customFocusPrompt: String = "",
+    val includeResumeContext: Boolean = true,
+    val includePortfolioLinks: Boolean = true,
+    val attachResumePdf: Boolean = true,
+    val recipientEmail: String = "",
+    val draftSubject: String = "",
+    val draftBody: String = "",
+    val matchedHighlights: List<String> = emptyList(),
+    val openingHook: String = "",
+    val modelUsed: String = "",
+    val generationState: CoverLetterGenerationState = CoverLetterGenerationState.Idle,
+    val isSavingDraft: Boolean = false,
+    val isSendingEmail: Boolean = false,
 )

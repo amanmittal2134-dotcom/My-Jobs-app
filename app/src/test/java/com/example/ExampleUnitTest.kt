@@ -237,4 +237,590 @@ class ExampleUnitTest {
     assertEquals("harish@cyborn.in", com.example.engine.EmailContentSanitizer.extractRawEmail("&lt;harish@cyborn.in&gt;"))
     assertEquals("", com.example.engine.EmailContentSanitizer.cleanAddressField("Not Provided"))
   }
+
+  @Test
+  fun modelIdentifierNormalizationAndPresetsWorkCleanly() {
+    val validator = com.example.security.NetworkSecurityValidator
+    assertEquals(
+      "gemini-3.5-flash-lite",
+      validator.normalizeModelIdentifier("Gemini 3.5 Flash Lite", "GEMINI_API")
+    )
+    assertEquals(
+      "gemini-2.5-flash",
+      validator.normalizeModelIdentifier("models/gemini-2.5-flash", "GEMINI_API")
+    )
+    assertEquals(
+      "google/gemini-2.0-flash-exp:free",
+      validator.normalizeModelIdentifier("google/gemini-2.0-flash-exp:free", "OPENROUTER")
+    )
+    assertEquals(
+      "gemini-3.5-flash-lite",
+      validator.validateModelIdentifier("Gemini 3.5 Flash Lite").getOrThrow()
+    )
+    assertTrue(validator.validateModelIdentifier("../../v1/files").isFailure)
+
+    com.example.data.AiProviderType.entries.forEach { provider ->
+      assertTrue(provider.suggestedModels.isNotEmpty())
+      assertTrue(validator.validateModelIdentifier(provider.defaultModel).isSuccess)
+    }
+  }
+
+  @Test
+  fun kanbanStageMappingCoversAllLeadStatuses() {
+    assertEquals(com.example.data.KanbanStage.PROSPECTS, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.READY))
+    assertEquals(com.example.data.KanbanStage.PROSPECTS, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.CAREER_PAGE))
+    assertEquals(com.example.data.KanbanStage.APPLIED, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.SENT))
+    assertEquals(com.example.data.KanbanStage.APPLIED, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.APPLIED_MANUAL))
+    assertEquals(com.example.data.KanbanStage.INTERVIEWING, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.REPLIED))
+    assertEquals(com.example.data.KanbanStage.INTERVIEWING, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.INTERVIEWING))
+    assertEquals(com.example.data.KanbanStage.OFFER, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.OFFER))
+    assertEquals(com.example.data.KanbanStage.CLOSED, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.REJECTED))
+    assertEquals(com.example.data.KanbanStage.CLOSED, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.SKIPPED))
+    assertEquals(com.example.data.KanbanStage.CLOSED, com.example.data.KanbanStage.fromLeadStatus(com.example.data.LeadStatus.BOUNCED))
+  }
+
+  @Test
+  fun kanbanCsvExporterBuildsReportWithStageHistoryAndEscaping() {
+    val utc = java.util.TimeZone.getTimeZone("UTC")
+    val exporter = com.example.engine.KanbanCsvExporter
+
+    // 1. History entry formatting + 50-entry cap
+    var history = emptyList<String>()
+    repeat(55) { idx ->
+      history = exporter.appendHistory(
+        existing = history,
+        stage = com.example.data.KanbanStage.INTERVIEWING,
+        status = com.example.data.LeadStatus.INTERVIEWING,
+        detail = "Round $idx | Technical\nReview",
+        timestampMs = 1_700_000_000_000L + (idx * 60_000L),
+      )
+    }
+    assertEquals(50, history.size)
+    assertFalse(history.last().contains("\n"))
+    assertTrue(history.last().contains("Round 54 / Technical Review"))
+
+    // 2. Build CSV across stages + formula safety + phone preservation + legacy fallback
+    val offerLead = com.example.data.JobLead(
+      id = "lead_offer",
+      jobTitle = "Senior Designer, \"Core\"",
+      companyName = "=EVIL()",
+      location = "Bengaluru, India",
+      experience = "3-5 yrs",
+      sourcePlatform = com.example.data.JobSourcePlatform.LINKEDIN_JOBS.name,
+      aiMatchScore = 92,
+      contactEmail = "@hr@acme.com",
+      contactPhone = "+919876543210",
+      applicationLink = "https://acme.example.com/jobs/1",
+      status = com.example.data.LeadStatus.OFFER.name,
+      stageNotes = "18 LPA offered, review Friday",
+      stageHistory = listOf(
+        exporter.formatHistoryEntry(
+          stage = com.example.data.KanbanStage.APPLIED,
+          status = com.example.data.LeadStatus.SENT,
+          detail = "Email sent to hr@acme.com",
+          timestampMs = 1_700_000_000_000L,
+        ),
+        exporter.formatHistoryEntry(
+          stage = com.example.data.KanbanStage.OFFER,
+          status = com.example.data.LeadStatus.OFFER,
+          detail = "Moved stage — 18 LPA offered",
+          timestampMs = 1_700_086_400_000L,
+        ),
+      ),
+    )
+    val closedLegacyLead = com.example.data.JobLead(
+      id = "lead_closed",
+      jobTitle = "Product Intern",
+      companyName = "Beta Labs",
+      sourcePlatform = com.example.data.JobSourcePlatform.NAUKRI_JOBS.name,
+      status = com.example.data.LeadStatus.REJECTED.name,
+      stageNotes = "Position filled",
+      stageHistory = emptyList(),
+    )
+
+    val fullCsv = exporter.buildCsvReport(
+      leads = listOf(closedLegacyLead, offerLead),
+      includeClosed = true,
+      timeZone = utc,
+    )
+    val fullLines = fullCsv.trim().lines()
+    assertEquals(3, fullLines.size)
+    assertTrue(fullLines[0].startsWith("Lead ID,Kanban Stage,Status,Job Title"))
+    // Offer lead appears before Closed lead when sorted by KanbanStage
+    assertTrue(fullLines[1].startsWith("lead_offer,Offer,Offer,"))
+    assertTrue(fullLines[1].contains("\"Senior Designer, \"\"Core\"\"\""))
+    assertTrue(fullLines[1].contains("'=EVIL()"))
+    assertTrue(fullLines[1].contains("'@hr@acme.com"))
+    assertTrue(fullLines[1].contains("+919876543210"))
+    assertTrue(fullLines[1].contains("Applied (Sent) — Email sent to hr@acme.com"))
+    assertTrue(fullLines[1].contains("Offer (Offer) — Moved stage — 18 LPA offered"))
+    // Closed legacy fallback renders readable timeline even with empty stageHistory
+    assertTrue(fullLines[2].startsWith("lead_closed,Closed,Rejected,"))
+    assertTrue(fullLines[2].contains("Captured via Naukri Jobs ; Closed (Rejected) — Position filled"))
+
+    // 3. Respect includeClosed = false
+    val activeOnlyCsv = exporter.buildCsvReport(
+      leads = listOf(closedLegacyLead, offerLead),
+      includeClosed = false,
+      timeZone = utc,
+    )
+    assertEquals(2, activeOnlyCsv.trim().lines().size)
+    assertFalse(activeOnlyCsv.contains("lead_closed"))
+  }
+
+  @Test
+  fun unreadRecruiterReplyDetectionMatchesLeadsAndExcludesBouncesAndReadMail() {
+    val service = ZohoMailService()
+    val leads = listOf(
+      com.example.data.JobLead(
+        id = "lead_1",
+        jobTitle = "Product Designer",
+        companyName = "Razorpay",
+        contactEmail = "ananya@razorpay.com",
+        status = com.example.data.LeadStatus.SENT.name,
+      ),
+      com.example.data.JobLead(
+        id = "lead_2",
+        jobTitle = "UI Engineer",
+        companyName = "Swiggy",
+        contactEmail = "careers@swiggy.in",
+        status = com.example.data.LeadStatus.SENT.name,
+      ),
+    )
+
+    val inbox = listOf(
+      // Unread direct match via domain & sender
+      com.example.data.MailMessage(
+        messageId = "msg_domain_match",
+        fromAddress = "Meera <meera@razorpay.com>",
+        toAddress = "amanmittal2134@gmail.com",
+        subject = "Re: Product Designer interview round",
+        snippet = "<p>Hi Aman, can we schedule a call tomorrow?</p>",
+        receivedTimeMs = 2_000L,
+        unread = true,
+      ),
+      // Unread recruiter keyword match without saved lead
+      com.example.data.MailMessage(
+        messageId = "msg_keyword_match",
+        fromAddress = "Talent Acquisition <talent@cred.club>",
+        toAddress = "amanmittal2134@gmail.com",
+        subject = "Shortlisted for Design Assessment",
+        snippet = "Congrats, you are shortlisted for next round.",
+        receivedTimeMs = 3_000L,
+        unread = true,
+      ),
+      // Bounce should be ignored
+      com.example.data.MailMessage(
+        messageId = "msg_bounce",
+        fromAddress = "MAILER-DAEMON@zoho.in",
+        toAddress = "amanmittal2134@gmail.com",
+        subject = "Undelivered Mail Returned to Sender",
+        snippet = "Address not found for careers@swiggy.in",
+        receivedTimeMs = 4_000L,
+        unread = true,
+      ),
+      // Already read message should not appear in unread replies
+      com.example.data.MailMessage(
+        messageId = "msg_already_read",
+        fromAddress = "ananya@razorpay.com",
+        toAddress = "amanmittal2134@gmail.com",
+        subject = "Earlier reply",
+        snippet = "Thanks for sending your portfolio.",
+        receivedTimeMs = 5_000L,
+        unread = false,
+      ),
+      // Unread unrelated newsletter should be ignored
+      com.example.data.MailMessage(
+        messageId = "msg_newsletter",
+        fromAddress = "digest@medium.com",
+        toAddress = "amanmittal2134@gmail.com",
+        subject = "Weekly design stories",
+        snippet = "Top 5 articles this week",
+        receivedTimeMs = 6_000L,
+        unread = true,
+      ),
+    )
+
+    val unreadReplies = service.findUnreadRecruiterReplies(inbox, leads)
+    assertEquals(2, unreadReplies.size)
+    // Sorted newest first
+    assertEquals("msg_keyword_match", unreadReplies[0].messageId)
+    assertFalse(unreadReplies[0].directLeadMatch)
+    assertEquals("Cred", unreadReplies[0].companyName)
+
+    assertEquals("msg_domain_match", unreadReplies[1].messageId)
+    assertTrue(unreadReplies[1].directLeadMatch)
+    assertEquals("Razorpay", unreadReplies[1].companyName)
+    assertEquals("Product Designer", unreadReplies[1].jobTitle)
+    assertEquals("Hi Aman, can we schedule a call tomorrow?", unreadReplies[1].snippet)
+  }
+
+  @Test
+  fun coverLetterPromptBuilderGroundsScrapedJobAndParsesStructuredJson() {
+    val lead = com.example.data.JobLead(
+      id = "lead_cl_1",
+      jobTitle = "Senior Jetpack Compose Engineer",
+      companyName = "CRED",
+      location = "Bengaluru, India",
+      experience = "3-5 years",
+      contactName = "Riya Sharma",
+      contactEmail = "riya@cred.club",
+      detectedSkills = listOf("Jetpack Compose", "Kotlin Coroutines", "Material 3"),
+      jobDescription = "Looking for a mobile engineer to build fluid Material 3 payment flows using Jetpack Compose and Kotlin Coroutines.",
+      sourcePlatform = com.example.data.JobSourcePlatform.LINKEDIN_JOBS.name,
+    )
+    val resume = com.example.data.ResumeRecord(
+      id = "res_1",
+      fileName = "Aman_Android_Resume.pdf",
+      candidateName = "Aman Mittal",
+      candidateSummary = "Android & Product Engineer shipping fintech Compose apps.",
+      extractedSkills = listOf("Kotlin", "Jetpack Compose", "Firebase"),
+      extractedText = "Built real-time UPI checkout and Material 3 design systems.",
+    )
+    val prefs = com.example.data.WorkspacePreferences(
+      senderFullName = "Aman Mittal",
+      senderEmail = "amanmittal2134@gmail.com",
+      senderPortfolioUrl = "https://aman.design",
+      senderSignature = "Best,\nAman Mittal",
+      includeSocialLinks = true,
+    )
+
+    val prompt = com.example.engine.CoverLetterPromptBuilder.buildPrompt(
+      lead = lead,
+      tone = com.example.data.CoverLetterTone.TECHNICAL_DEEP_DIVE,
+      length = com.example.data.CoverLetterLength.STANDARD,
+      customFocusPrompt = "Mention UPI checkout latency optimization",
+      includeResumeContext = true,
+      includePortfolioLinks = true,
+      resume = resume,
+      prefs = prefs,
+      trainingBlock = "=== USER AI TRAINING BRAIN ===\nKeep paragraphs concise.",
+    )
+    assertTrue(prompt.contains("Senior Jetpack Compose Engineer"))
+    assertTrue(prompt.contains("CRED"))
+    assertTrue(prompt.contains("Material 3 payment flows"))
+    assertTrue(prompt.contains("Technical Deep-Dive"))
+    assertTrue(prompt.contains("130–185 words"))
+    assertTrue(prompt.contains("Mention UPI checkout latency optimization"))
+    assertTrue(prompt.contains("Aman_Android_Resume.pdf"))
+    assertTrue(prompt.contains("https://aman.design"))
+
+    val json = """
+      {
+        "subject": "Jetpack Compose Engineer for CRED — Aman Mittal",
+        "body": "Hi Riya,\n\nYour note about Material 3 payment flows caught my eye.\n\nBest,\nAman Mittal",
+        "matchedHighlights": [
+          "Jetpack Compose UI architecture",
+          "Material 3 fintech checkout flows"
+        ],
+        "openingHook": "Led with Material 3 payment flow alignment"
+      }
+    """.trimIndent()
+    val parsed = com.example.engine.CoverLetterPromptBuilder.parseCoverLetterStudioJson(
+      jsonStr = json,
+      lead = lead,
+      prefs = prefs,
+      modelUsed = "Firebase AI · gemini-4-hydrogen",
+    )
+    assertEquals("Jetpack Compose Engineer for CRED — Aman Mittal", parsed.subject)
+    assertTrue(parsed.body.contains("Material 3 payment flows"))
+    assertEquals(2, parsed.matchedHighlights.size)
+    assertEquals("Led with Material 3 payment flow alignment", parsed.openingHook)
+    assertEquals("Firebase AI · gemini-4-hydrogen", parsed.modelUsed)
+
+    val partialStream = """{"subject":"Compose Engineer — CRED","body":"Hi Riya,\n\nI built Material 3"""
+    val preview = com.example.engine.CoverLetterPromptBuilder.extractLiveStreamingPreview(partialStream)
+    assertTrue(preview.contains("Subject: Compose Engineer — CRED"))
+    assertTrue(preview.contains("Hi Riya,\n\nI built Material 3"))
+
+    assertTrue(
+      com.example.engine.CoverLetterPromptBuilder.isFirebaseSetupOrAppCheckError(
+        IllegalStateException("HTTP 403 App Check token is invalid")
+      )
+    )
+    assertFalse(
+      com.example.engine.CoverLetterPromptBuilder.isFirebaseSetupOrAppCheckError(
+        IllegalStateException("Network connection reset by peer")
+      )
+    )
+  }
+
+  @Test
+  fun salaryAnalyticsEngineParsesCurrenciesAndAggregatesByRoleAndExperience() {
+    // 1. ApifyNormalizer.extractSalaryText handles LPA, monthly INR, USD, and ignores Not Disclosed
+    assertEquals("₹10 - 16 LPA", com.example.engine.ApifyNormalizer.extractSalaryText("Hiring UI/UX Designer, CTC ₹10 - 16 LPA in Bengaluru"))
+    assertEquals("₹60,000 - ₹80,000 / month", com.example.engine.ApifyNormalizer.extractSalaryText("Stipend/Salary: ₹60,000 - ₹80,000 / month"))
+    assertEquals("$90k - $120k per year", com.example.engine.ApifyNormalizer.extractSalaryText("Remote Android role paying $90k - $120k per year"))
+    assertEquals("$90k - $120k", com.example.engine.ApifyNormalizer.extractSalaryText("Remote Android role paying $90k - $120k"))
+    assertEquals("", com.example.engine.ApifyNormalizer.extractSalaryText("Salary: Not Disclosed. Location: Meerut, 2026"))
+
+    val engine = com.example.engine.SalaryAnalyticsEngine
+
+    // 2. Monthly INR converts to annual LPA (₹50,000 - ₹70,000/mo -> 6.0 - 8.4 LPA, avg 7.2)
+    val monthlyOffer = engine.parseSalaryString("₹50,000 - ₹70,000 / month", preferIndianCurrency = true)
+    assertNotNull(monthlyOffer)
+    assertEquals(7.2, monthlyOffer!!.midLpa, 0.05)
+    assertTrue(monthlyOffer.indianCurrency)
+
+    // 3. USD annual range preserves exact USD K and converts deterministically to INR LPA
+    val usdOffer = engine.parseSalaryString("$100k - $140k / yr", preferIndianCurrency = false)
+    assertNotNull(usdOffer)
+    assertEquals(120.0, usdOffer!!.midUsdK, 0.05)
+    assertFalse(usdOffer.indianCurrency)
+
+    // 4. Full Role x Experience aggregation across leads
+    val leads = listOf(
+      com.example.data.JobLead(
+        id = "s1",
+        jobTitle = "Product Designer",
+        companyName = "Razorpay",
+        location = "Bengaluru, India",
+        experience = "1-2 years",
+        salaryText = "₹12 - 16 LPA",
+      ),
+      com.example.data.JobLead(
+        id = "s2",
+        jobTitle = "Senior UI/UX Designer",
+        companyName = "CRED",
+        location = "Bengaluru, India",
+        experience = "5+ years",
+        salaryText = "₹28 - 36 LPA",
+      ),
+      com.example.data.JobLead(
+        id = "s3",
+        jobTitle = "UI/UX Intern",
+        companyName = "Noida Studio",
+        location = "Noida, India",
+        experience = "Fresher",
+        jobDescription = "Monthly pay ₹25,000 - ₹35,000 / month in Noida.",
+      ),
+      com.example.data.JobLead(
+        id = "s4",
+        jobTitle = "Android Developer (Kotlin)",
+        companyName = "Swiggy",
+        location = "Bengaluru, India",
+        experience = "3-5 years",
+        salaryText = "₹22 - 26 LPA",
+      ),
+      com.example.data.JobLead(
+        id = "s5",
+        jobTitle = "Android Intern",
+        companyName = "Meerut Tech",
+        location = "Meerut, Uttar Pradesh",
+        experience = "0-1 yr",
+        salaryText = "Not Disclosed",
+      ),
+    )
+
+    val snapshot = engine.analyze(leads)
+    assertEquals(5, snapshot.totalLeadsAnalyzed)
+    assertEquals(4, snapshot.leadsWithSalary)
+    assertEquals(com.example.engine.SalaryDisplayUnit.INR_LPA, snapshot.recommendedUnit)
+    assertEquals(2, snapshot.roleSummaries.size)
+
+    val designRole = snapshot.roleSummaries.first { it.roleCategory == "UI/UX Design" }
+    assertEquals(3, designRole.totalCount)
+    assertEquals(32.0, designRole.byExperience[com.example.engine.SalaryExperienceTier.SENIOR]!!.avgLpa, 0.05)
+    assertEquals(14.0, designRole.byExperience[com.example.engine.SalaryExperienceTier.JUNIOR]!!.avgLpa, 0.05)
+    assertEquals(3.6, designRole.byExperience[com.example.engine.SalaryExperienceTier.FRESHER]!!.avgLpa, 0.05)
+
+    val mobileRole = snapshot.roleSummaries.first { it.roleCategory == "Mobile Eng" }
+    assertEquals(1, mobileRole.totalCount)
+    assertEquals(24.0, mobileRole.byExperience[com.example.engine.SalaryExperienceTier.MID]!!.avgLpa, 0.05)
+
+    assertEquals("CRED", snapshot.highestOfferCompany)
+    assertEquals(36.0, snapshot.highestOfferLpa, 0.05)
+    assertEquals("₹24L", engine.formatValue(24.0, com.example.engine.SalaryDisplayUnit.INR_LPA))
+  }
+
+  @Test
+  fun gradientColorSystemResolvesDualTripleAndCustomGradients() {
+    // 1. Curated Dual & Triple preset counts and stop counts
+    val dualPresets = com.example.ui.theme.GradientPreset.dualPresets
+    val triplePresets = com.example.ui.theme.GradientPreset.triplePresets
+    assertEquals(6, dualPresets.size)
+    assertEquals(6, triplePresets.size)
+    dualPresets.forEach { assertEquals(2, it.stops.size) }
+    triplePresets.forEach { assertEquals(3, it.stops.size) }
+
+    // 2. Hex parsing, formatting & HSL round-trip
+    val parsedIndigo = com.example.ui.theme.parseHexColorOrNull("#4F46E5")
+    assertNotNull(parsedIndigo)
+    assertEquals("#4F46E5", com.example.ui.theme.colorToHexString(parsedIndigo!!))
+    assertNotNull(com.example.ui.theme.parseHexColorOrNull("06b6d4"))
+    assertNull(com.example.ui.theme.parseHexColorOrNull("not-hex"))
+    assertNull(com.example.ui.theme.parseHexColorOrNull("#12345"))
+
+    val (h, s, l) = com.example.ui.theme.composeColorToHsl(parsedIndigo)
+    val roundTripped = com.example.ui.theme.hslToComposeColor(h, s, l)
+    assertEquals(parsedIndigo.red, roundTripped.red, 0.02f)
+    assertEquals(parsedIndigo.green, roundTripped.green, 0.02f)
+    assertEquals(parsedIndigo.blue, roundTripped.blue, 0.02f)
+
+    // 3. Solid (NONE) leaves gradient inactive
+    val solidSpec = com.example.ui.theme.resolveGradientSpec(
+      com.example.data.WorkspacePreferences(gradientMode = "NONE")
+    )
+    assertFalse(solidSpec.isActive)
+    assertTrue(solidSpec.stops.isEmpty())
+
+    // 4. Dual preset resolution
+    val dualSpec = com.example.ui.theme.resolveGradientSpec(
+      com.example.data.WorkspacePreferences(
+        gradientMode = "DUAL",
+        gradientPresetKey = "SUNSET_CORAL",
+        gradientDirection = "HORIZONTAL",
+        gradientApplyBackdrop = true,
+        gradientApplyButtons = false,
+      )
+    )
+    assertTrue(dualSpec.isActive)
+    assertTrue(dualSpec.showsBackdrop)
+    assertFalse(dualSpec.usesButtonGradient)
+    assertEquals(2, dualSpec.stops.size)
+    assertEquals(com.example.ui.theme.GradientDirection.HORIZONTAL, dualSpec.direction)
+    assertEquals(com.example.ui.theme.GradientPreset.SUNSET_CORAL.stops, dualSpec.stops)
+
+    // 5. Triple preset resolution
+    val tripleSpec = com.example.ui.theme.resolveGradientSpec(
+      com.example.data.WorkspacePreferences(
+        gradientMode = "TRIPLE",
+        gradientPresetKey = "NORDIC_AURORA",
+        gradientDirection = "RADIAL",
+      )
+    )
+    assertTrue(tripleSpec.isActive)
+    assertEquals(3, tripleSpec.stops.size)
+    assertEquals(com.example.ui.theme.GradientDirection.RADIAL, tripleSpec.direction)
+    assertEquals(com.example.ui.theme.GradientPreset.NORDIC_AURORA.stops, tripleSpec.stops)
+
+    // 6. Custom 2-stop & 3-stop resolution (plus invalid hex graceful fallback)
+    val customDual = com.example.ui.theme.resolveGradientSpec(
+      com.example.data.WorkspacePreferences(
+        gradientMode = "CUSTOM",
+        customGradientStop1Hex = "#10B981",
+        customGradientStop2Hex = "#F59E0B",
+        customGradientStop3Hex = "#EC4899",
+        customGradientUseTriple = false,
+        gradientDirection = "VERTICAL",
+      )
+    )
+    assertTrue(customDual.isActive)
+    assertEquals(2, customDual.stops.size)
+    assertEquals("#10B981", com.example.ui.theme.colorToHexString(customDual.stops[0]))
+    assertEquals("#F59E0B", com.example.ui.theme.colorToHexString(customDual.stops[1]))
+
+    val customTripleFallback = com.example.ui.theme.resolveGradientSpec(
+      com.example.data.WorkspacePreferences(
+        gradientMode = "CUSTOM",
+        customGradientStop1Hex = "#10B981",
+        customGradientStop2Hex = "INVALID",
+        customGradientStop3Hex = "#EC4899",
+        customGradientUseTriple = true,
+      )
+    )
+    assertTrue(customTripleFallback.isActive)
+    assertEquals(3, customTripleFallback.stops.size)
+    assertEquals("#EC4899", com.example.ui.theme.colorToHexString(customTripleFallback.stops[2]))
+  }
+
+  @Test
+  fun waterGlassSpecResolvesFrostBlurAndIntensityClamping() {
+    // 1. Default preferences enable frosted water glass cards cleanly
+    val defaultSpec = com.example.ui.theme.resolveGlassSpec(com.example.data.WorkspacePreferences())
+    assertTrue(defaultSpec.enabled)
+    assertFalse(defaultSpec.isFullLiquidStyle)
+    assertEquals(18f, defaultSpec.blurRadiusDp.value, 0.01f)
+
+    // 2. Explicit disable removes blur when not in LIQUID_GLASS UI style
+    val disabledSpec = com.example.ui.theme.resolveGlassSpec(
+      com.example.data.WorkspacePreferences(
+        uiStyle = "MATERIAL_EXPRESSIVE",
+        frostedGlassWidgets = false,
+      )
+    )
+    assertFalse(disabledSpec.enabled)
+    assertEquals(0f, disabledSpec.blurRadiusDp.value, 0.01f)
+
+    // 3. LIQUID_GLASS style keeps full liquid glass active and clamps blur intensity
+    val liquidHigh = com.example.ui.theme.resolveGlassSpec(
+      com.example.data.WorkspacePreferences(
+        uiStyle = "LIQUID_GLASS",
+        frostedGlassWidgets = false,
+        glassBlurIntensity = 4.0,
+      )
+    )
+    assertTrue(liquidHigh.enabled)
+    assertTrue(liquidHigh.isFullLiquidStyle)
+    assertEquals(1.5f, liquidHigh.clampedIntensity, 0.01f)
+    assertEquals(27f, liquidHigh.blurRadiusDp.value, 0.01f)
+
+    val liquidLow = com.example.ui.theme.resolveGlassSpec(
+      com.example.data.WorkspacePreferences(
+        frostedGlassWidgets = true,
+        glassBlurIntensity = 0.1,
+      )
+    )
+    assertEquals(0.45f, liquidLow.clampedIntensity, 0.01f)
+  }
+
+  @Test
+  fun coverLetterCustomJobDescriptionBuildsLeadInfersSkillsAndParsesFencedJson() {
+    val customLead = com.example.engine.CoverLetterPromptBuilder.buildCustomJobLead(
+      jobTitle = "",
+      companyName = "Zeta",
+      contactName = "Karan Mehta",
+      location = "Bengaluru",
+      recipientEmail = "karan@zeta.tech",
+      jobDescription = """
+        Staff Android Developer
+        Build high-throughput Material 3 fintech experiences with Kotlin, Jetpack Compose, Coroutines, Firebase, and Hilt.
+        Compensation: ₹32 - 42 LPA.
+      """.trimIndent(),
+    )
+
+    assertEquals("Staff Android Developer", customLead.jobTitle)
+    assertEquals("Zeta", customLead.companyName)
+    assertEquals("Karan Mehta", customLead.contactName)
+    assertEquals("₹32 - 42 LPA", customLead.salaryText)
+    assertTrue(customLead.detectedSkills.containsAll(listOf("Kotlin", "Jetpack Compose", "Coroutines", "Material 3", "Firebase", "Hilt")))
+
+    val prefs = com.example.data.WorkspacePreferences(senderFullName = "Aman Mittal")
+    val customPrompt = com.example.engine.CoverLetterPromptBuilder.buildPrompt(
+      lead = customLead,
+      tone = com.example.data.CoverLetterTone.STARTUP_BUILDER,
+      length = com.example.data.CoverLetterLength.SHORT_COLD,
+      customFocusPrompt = "Highlight Compose rendering speed",
+      includeResumeContext = false,
+      includePortfolioLinks = false,
+      resume = null,
+      prefs = prefs,
+      trainingBlock = "",
+      isCustomJobDescription = true,
+    )
+    assertTrue(customPrompt.contains("CUSTOM / PASTED") || customPrompt.contains("PASTED BY CANDIDATE"))
+    assertTrue(customPrompt.contains("Custom Pasted Job Description"))
+    assertTrue(customPrompt.contains("Staff Android Developer"))
+    assertTrue(customPrompt.contains("Startup Builder"))
+
+    val fencedJson = """
+      ```json
+      {
+        "subject": "Staff Android Developer — Zeta",
+        "body": "Hi Karan,\n\nI noticed Zeta is scaling Material 3 fintech workflows in Compose.\n\nBest,\nAman Mittal",
+        "matchedHighlights": ["Jetpack Compose & Material 3", "Kotlin Coroutines"],
+        "openingHook": "Focused on Compose fintech throughput"
+      }
+      ```
+    """.trimIndent()
+    val parsed = com.example.engine.CoverLetterPromptBuilder.parseCoverLetterStudioJson(
+      jsonStr = fencedJson,
+      lead = customLead,
+      prefs = prefs,
+      modelUsed = "Firebase AI · gemini-4-hydrogen",
+    )
+    assertEquals("Staff Android Developer — Zeta", parsed.subject)
+    assertTrue(parsed.body.contains("Material 3 fintech workflows"))
+    assertEquals(2, parsed.matchedHighlights.size)
+  }
 }

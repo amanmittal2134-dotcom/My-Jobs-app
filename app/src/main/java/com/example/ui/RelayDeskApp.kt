@@ -1,6 +1,10 @@
 package com.example.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -8,6 +12,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -16,11 +21,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Home
@@ -39,13 +45,9 @@ import androidx.compose.material.icons.outlined.WorkOutline
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
@@ -56,7 +58,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -69,16 +71,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -98,14 +108,18 @@ import com.example.security.isAuthorizedOwner
 import com.example.security.signOutAccount
 import com.example.ui.theme.AccentOption
 import com.example.ui.theme.AppFontStyle
+import com.example.ui.theme.GradientAppBackdrop
 import com.example.ui.theme.LiquidGlassBackdrop
-import com.example.ui.theme.LiquidGlassContainer
 import com.example.ui.theme.LocalDesignTokens
+import com.example.ui.theme.LocalGlassSpec
+import com.example.ui.theme.LocalGradientSpec
 import com.example.ui.theme.LocalIsDarkTheme
 import com.example.ui.theme.RelayDeskTheme
 import com.example.ui.theme.SurfaceStyle
 import com.example.ui.theme.ThemeMode
 import com.example.ui.theme.UiStyle
+import com.example.ui.theme.resolveGlassSpec
+import com.example.ui.theme.resolveGradientSpec
 import com.example.viewmodel.BannerMessage
 import com.example.viewmodel.RelayDeskViewModel
 import com.google.firebase.Firebase
@@ -235,6 +249,7 @@ private fun AuthenticatedWorkspace(
     val activeMailFolder by viewModel.activeMailFolder.collectAsStateWithLifecycle()
     val isMailLoading by viewModel.isMailLoading.collectAsStateWithLifecycle()
     val mailError by viewModel.mailError.collectAsStateWithLifecycle()
+    val zohoInboxLiveStatus by viewModel.zohoInboxLiveStatus.collectAsStateWithLifecycle()
     val banner by viewModel.banner.collectAsStateWithLifecycle()
     val testingApifyId by viewModel.testingApifyId.collectAsStateWithLifecycle()
     val isZohoTesting by viewModel.isZohoTesting.collectAsStateWithLifecycle()
@@ -243,6 +258,8 @@ private fun AuthenticatedWorkspace(
     val firebaseHealth by viewModel.firebaseHealth.collectAsStateWithLifecycle()
     val isFirebaseTesting by viewModel.isFirebaseTesting.collectAsStateWithLifecycle()
     val testingAiProviderId by viewModel.testingAiProviderId.collectAsStateWithLifecycle()
+    val fetchedProviderModels by viewModel.fetchedProviderModels.collectAsStateWithLifecycle()
+    val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
     val playgroundOutput by viewModel.playgroundOutput.collectAsStateWithLifecycle()
     val playgroundProviderUsed by viewModel.playgroundProviderUsed.collectAsStateWithLifecycle()
     val aiTrainingProfile by viewModel.aiTrainingProfile.collectAsStateWithLifecycle()
@@ -256,6 +273,7 @@ private fun AuthenticatedWorkspace(
     val isMcpBusy by viewModel.isMcpBusy.collectAsStateWithLifecycle()
     val mcpOutput by viewModel.mcpOutput.collectAsStateWithLifecycle()
     val mcpLastToolName by viewModel.mcpLastToolName.collectAsStateWithLifecycle()
+    val coverLetterStudioState by viewModel.coverLetterStudioState.collectAsStateWithLifecycle()
 
     LaunchedEffect(pendingZohoAuthCode) {
         if (!pendingZohoAuthCode.isNullOrBlank()) {
@@ -277,9 +295,12 @@ private fun AuthenticatedWorkspace(
     }
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var requestedLeadsSection by remember { mutableStateOf<Int?>(null) }
+    var leadsSectionRequestVersion by remember { mutableIntStateOf(0) }
     var targetSettingsCategory by remember { mutableStateOf(SettingsCategory.ALL) }
     var settingsRequestVersion by remember { mutableIntStateOf(0) }
     var pendingComposeRequest by remember { mutableStateOf<ComposeEmailRequest?>(null) }
+    var pendingOpenMessageId by remember { mutableStateOf<String?>(null) }
 
     fun openSettingsCategory(category: SettingsCategory) {
         targetSettingsCategory = category
@@ -309,6 +330,9 @@ private fun AuthenticatedWorkspace(
         ThemeMode.SYSTEM -> systemDark
     }
 
+    val gradientSpec = remember(preferences) { resolveGradientSpec(preferences) }
+    val glassSpec = remember(preferences) { resolveGlassSpec(preferences) }
+
     RelayDeskTheme(
         darkTheme = isDarkTheme,
         accent = AccentOption.fromKey(preferences.accentColor),
@@ -317,27 +341,39 @@ private fun AuthenticatedWorkspace(
         surfaceStyle = SurfaceStyle.fromKey(preferences.surfaceStyle),
         fontStyle = AppFontStyle.fromKey(preferences.fontStyle),
         fontScale = preferences.fontScale.toFloat(),
+        gradientSpec = gradientSpec,
+        glassSpec = glassSpec,
     ) {
         val tokens = LocalDesignTokens.current
+        val activeGlass = LocalGlassSpec.current
+        val hasAtmosphericBackdrop = tokens.isLiquidGlass || activeGlass.enabled || gradientSpec.showsBackdrop
         Box(modifier = Modifier.fillMaxSize()) {
-            if (tokens.isLiquidGlass) {
+            if ((tokens.isLiquidGlass || activeGlass.enabled) && !gradientSpec.showsBackdrop) {
                 LiquidGlassBackdrop(
                     isDark = isDarkTheme,
                     accentColor = MaterialTheme.colorScheme.primary,
+                    subtleMode = !tokens.isLiquidGlass,
+                )
+            }
+            if (gradientSpec.showsBackdrop) {
+                GradientAppBackdrop(
+                    isDark = isDarkTheme,
+                    gradientSpec = gradientSpec,
+                    baseBackground = MaterialTheme.colorScheme.background,
                 )
             }
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val useRail = maxWidth >= 700.dp
 
                 Scaffold(
-                    containerColor = if (tokens.isLiquidGlass) Color.Transparent else MaterialTheme.colorScheme.background,
+                    containerColor = if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.background,
                     contentWindowInsets = WindowInsets.safeDrawing,
                     topBar = {
                         // Mail (Tab 2), AI Train (Tab 3), and Settings (Tab 4) render their own integrated headers
                         if (selectedTab == 0 || selectedTab == 1) {
                             TopAppBar(
                                 colors = TopAppBarDefaults.topAppBarColors(
-                                    containerColor = if (tokens.isLiquidGlass) Color.Transparent else MaterialTheme.colorScheme.background,
+                                    containerColor = if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.background,
                                 ),
                                 title = {
                                     Row(
@@ -400,64 +436,13 @@ private fun AuthenticatedWorkspace(
                     },
                     bottomBar = {
                         if (!useRail) {
-                            if (tokens.isLiquidGlass) {
-                                LiquidGlassNavigationDock(
-                                    selectedTab = selectedTab,
-                                    readyLeadsCount = readyLeadsCount,
-                                    unreadMailCount = unreadMailCount,
-                                    trainedRulesCount = aiTrainingProfile.trainedRules.size,
-                                    onSelectTab = { selectedTab = it },
-                                )
-                            } else {
-                                Column {
-                                    if (tokens.navBarTopBorder) {
-                                        HorizontalDivider(
-                                            thickness = tokens.cardBorderWidth.coerceAtLeast(0.5.dp),
-                                            color = MaterialTheme.colorScheme.outlineVariant,
-                                        )
-                                    }
-                                    NavigationBar(
-                                        containerColor = if (tokens.useTonalCards) {
-                                            MaterialTheme.colorScheme.surfaceContainerLow
-                                        } else {
-                                            MaterialTheme.colorScheme.surface
-                                        },
-                                        tonalElevation = 0.dp,
-                                    ) {
-                                        NAV_DESTINATIONS.forEachIndexed { index, dest ->
-                                            val selected = selectedTab == index
-                                            val badgeCount = when (index) {
-                                                1 -> readyLeadsCount
-                                                2 -> unreadMailCount
-                                                3 -> aiTrainingProfile.trainedRules.size
-                                                else -> 0
-                                            }
-                                            NavigationBarItem(
-                                                selected = selected,
-                                                onClick = { selectedTab = index },
-                                                colors = NavigationBarItemDefaults.colors(
-                                                    indicatorColor = if (tokens.style == UiStyle.CUPERTINO_MINIMAL || tokens.style == UiStyle.NOTHING_MONO) {
-                                                        Color.Transparent
-                                                    } else {
-                                                        MaterialTheme.colorScheme.secondaryContainer
-                                                    },
-                                                    selectedIconColor = MaterialTheme.colorScheme.primary,
-                                                    selectedTextColor = MaterialTheme.colorScheme.primary,
-                                                ),
-                                                icon = {
-                                                    NavIconWithBadge(
-                                                        icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                                        contentDescription = stringResource(dest.labelRes),
-                                                        badgeCount = badgeCount,
-                                                    )
-                                                },
-                                                label = { Text(stringResource(dest.labelRes)) },
-                                                modifier = Modifier.testTag(dest.tag),
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            FloatingCapsuleNavigationDock(
+                                selectedTab = selectedTab,
+                                readyLeadsCount = readyLeadsCount,
+                                unreadMailCount = unreadMailCount,
+                                trainedRulesCount = aiTrainingProfile.trainedRules.size,
+                                onSelectTab = { selectedTab = it },
+                            )
                         }
                     },
                     snackbarHost = {
@@ -474,7 +459,7 @@ private fun AuthenticatedWorkspace(
                     ) {
                         if (useRail) {
                             NavigationRail(
-                                containerColor = if (tokens.isLiquidGlass) Color.Transparent else MaterialTheme.colorScheme.surface,
+                                containerColor = if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.surface,
                             ) {
                             Spacer(Modifier.size(8.dp))
                             NAV_DESTINATIONS.forEachIndexed { index, dest ->
@@ -520,6 +505,7 @@ private fun AuthenticatedWorkspace(
                                 isAiBusy = isAiBusy,
                                 activeApifyLabel = activeApify?.label,
                                 zohoConnected = zohoReady,
+                                zohoLiveStatus = zohoInboxLiveStatus,
                                 onUpdateForm = viewModel::updateCampaignForm,
                                 onAutoFillPrompt = viewModel::autoFillCampaignFromPrompt,
                                 onLaunchCampaign = viewModel::launchCampaign,
@@ -528,12 +514,26 @@ private fun AuthenticatedWorkspace(
                                     pendingComposeRequest = ComposeEmailRequest()
                                     selectedTab = 2
                                 },
+                                onOpenCoverLetterStudio = {
+                                    viewModel.openCoverLetterGenerator(null)
+                                },
                                 onSyncReplies = viewModel::syncRepliesAndBounces,
+                                onToggleZohoAutoPolling = viewModel::toggleZohoAutoPolling,
+                                onOpenRecruiterMessage = { messageId ->
+                                    viewModel.selectMailFolder(com.example.data.MailFolder.RECRUITERS)
+                                    pendingOpenMessageId = messageId
+                                    selectedTab = 2
+                                },
                                 onOpenAiStudio = { openSettingsCategory(SettingsCategory.AI_STUDIO) },
                                 onOpenAiTrainer = { selectedTab = 3 },
                                 onOpenApiKeys = { openSettingsCategory(SettingsCategory.API_KEYS) },
                                 onOpenAppearance = { openSettingsCategory(SettingsCategory.APPEARANCE) },
                                 onJumpToLeads = { selectedTab = 1 },
+                                onOpenSalaryChart = {
+                                    requestedLeadsSection = 5
+                                    leadsSectionRequestVersion++
+                                    selectedTab = 1
+                                },
                                 onJumpToMail = { selectedTab = 2 },
                             )
                             1 -> LeadsScreen(
@@ -553,8 +553,15 @@ private fun AuthenticatedWorkspace(
                                 onUpdateCompanyName = viewModel::updateLeadCompanyName,
                                 onSkipLead = viewModel::skipLead,
                                 onToggleManualApplied = viewModel::toggleManualApplied,
+                                onMoveLeadStage = viewModel::moveLeadToKanbanStage,
+                                onUpdateLeadStageNotes = viewModel::updateLeadStageNotes,
                                 onDraftTailoredEmail = viewModel::draftTailoredEmail,
+                                onOpenCoverLetterStudio = { lead -> viewModel.openCoverLetterGenerator(lead) },
                                 onSendLeadEmail = viewModel::sendLeadEmailNow,
+                                onNotifyMessage = viewModel::notifyCsvExportResult,
+                                requestedSection = requestedLeadsSection,
+                                sectionRequestVersion = leadsSectionRequestVersion,
+                                onJumpToScraper = { selectedTab = 0 },
                             )
                             2 -> MailClientScreen(
                                 zohoCredentials = secretBundle.zohoCredentials,
@@ -569,6 +576,8 @@ private fun AuthenticatedWorkspace(
                                 errorMessage = mailError,
                                 externalComposeRequest = pendingComposeRequest,
                                 onExternalComposeConsumed = { pendingComposeRequest = null },
+                                externalOpenMessageId = pendingOpenMessageId,
+                                onExternalOpenMessageConsumed = { pendingOpenMessageId = null },
                                 onSelectFolder = viewModel::selectMailFolder,
                                 onRefreshAll = viewModel::refreshAllMail,
                                 onSyncReplies = viewModel::syncRepliesAndBounces,
@@ -635,6 +644,8 @@ private fun AuthenticatedWorkspace(
                                 testingAiProviderId = testingAiProviderId,
                                 playgroundOutput = playgroundOutput,
                                 playgroundProviderUsed = playgroundProviderUsed,
+                                fetchedModels = fetchedProviderModels,
+                                isFetchingModels = isFetchingModels,
                                 resumes = resumes,
                                 cloudVaultMeta = cloudVaultMeta,
                                 testingApifyId = testingApifyId,
@@ -647,6 +658,9 @@ private fun AuthenticatedWorkspace(
                                 showBackButton = false,
                                 onTestFirebaseConnection = { viewModel.testFirebaseConnection(silent = false) },
                                 onAddAiProvider = viewModel::addAiProvider,
+                                onUpdateAiProvider = viewModel::updateAiProvider,
+                                onFetchModels = viewModel::fetchModelsForProvider,
+                                onClearFetchedModels = viewModel::clearFetchedProviderModels,
                                 onToggleAiProvider = viewModel::toggleAiProviderEnabled,
                                 onTestAiProvider = viewModel::testAiProvider,
                                 onRemoveAiProvider = viewModel::removeAiProvider,
@@ -692,13 +706,42 @@ private fun AuthenticatedWorkspace(
                     }
                 }
             }
+
+            CoverLetterStudioSheet(
+                state = coverLetterStudioState,
+                leads = leads,
+                defaultResume = defaultResume,
+                zohoConnected = zohoReady,
+                onDismiss = viewModel::closeCoverLetterGenerator,
+                onSelectSourceMode = viewModel::setCoverLetterSourceMode,
+                onSelectLead = viewModel::selectCoverLetterLead,
+                onUpdateCustomJob = viewModel::updateCoverLetterCustomJob,
+                onCopyLeadToCustomJd = viewModel::copyLeadToCustomCoverLetterJd,
+                onUpdateConfig = viewModel::updateCoverLetterConfig,
+                onUpdateDraftText = viewModel::updateCoverLetterDraftText,
+                onGenerateWithFirebaseAi = viewModel::generateCoverLetterWithFirebaseAi,
+                onSaveDraftToLead = viewModel::saveCoverLetterDraftToLead,
+                onOpenInMailComposer = { to, subject, body, attach ->
+                    viewModel.closeCoverLetterGenerator()
+                    pendingComposeRequest = ComposeEmailRequest(
+                        to = to,
+                        subject = subject,
+                        body = body,
+                        attachResume = attach,
+                    )
+                    selectedTab = 2
+                },
+                onSendViaZoho = { viewModel.sendCoverLetterViaZoho() },
+                onJumpToScraper = { selectedTab = 0 },
+                onNotifyCopied = { msg -> viewModel.notifyCsvExportResult(true, msg) },
+            )
         }
     }
 }
 }
 
 @Composable
-private fun LiquidGlassNavigationDock(
+private fun FloatingCapsuleNavigationDock(
     selectedTab: Int,
     readyLeadsCount: Int,
     unreadMailCount: Int,
@@ -706,96 +749,177 @@ private fun LiquidGlassNavigationDock(
     onSelectTab: (Int) -> Unit,
 ) {
     val isDark = LocalIsDarkTheme.current
+    val glassSpec = LocalGlassSpec.current
     val primary = MaterialTheme.colorScheme.primary
+
+    val capsuleBaseBrush = if (isDark) {
+        Brush.verticalGradient(
+            listOf(
+                Color(0xFF1E242E).copy(alpha = 0.88f),
+                Color(0xFF11151B).copy(alpha = 0.92f),
+            )
+        )
+    } else {
+        Brush.verticalGradient(
+            listOf(
+                Color(0xFF282B28).copy(alpha = 0.94f),
+                Color(0xFF181A18).copy(alpha = 0.96f),
+            )
+        )
+    }
+    val capsuleRimBrush = Brush.linearGradient(
+        listOf(
+            Color.White.copy(alpha = if (isDark) 0.36f else 0.42f),
+            primary.copy(alpha = 0.32f),
+            Color.White.copy(alpha = 0.14f),
+        )
+    )
+    val activeAccentDot = Color(0xFFB7E048)
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        LiquidGlassContainer(
-            shape = RoundedCornerShape(32.dp),
-            isDark = isDark,
-            elevationShadow = if (isDark) 14.dp else 12.dp,
-            modifier = Modifier.fillMaxWidth(),
+        Box(
+            modifier = Modifier
+                .widthIn(max = 330.dp)
+                .shadow(
+                    elevation = if (isDark) 18.dp else 14.dp,
+                    shape = CircleShape,
+                    ambientColor = Color.Black.copy(alpha = 0.45f),
+                    spotColor = Color.Black.copy(alpha = 0.45f),
+                )
+                .clip(CircleShape),
         ) {
+            // Subtle GPU-blurred dark frosted glass underlay behind the dock
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .then(
+                        if (glassSpec.enabled && glassSpec.blurRadiusDp > 0.dp) {
+                            Modifier.blur(glassSpec.blurRadiusDp.coerceAtMost(20.dp), BlurredEdgeTreatment.Rectangle)
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .background(capsuleBaseBrush)
+            )
+
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    .background(Color.Transparent)
+                    .border(width = 1.dp, brush = capsuleRimBrush, shape = CircleShape)
+                    .padding(horizontal = 7.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 NAV_DESTINATIONS.forEachIndexed { index, dest ->
-                    val selected = selectedTab == index
+                    val isSelected = selectedTab == index
+                    val label = stringResource(dest.labelRes)
                     val badgeCount = when (index) {
                         1 -> readyLeadsCount
                         2 -> unreadMailCount
                         3 -> trainedRulesCount
                         else -> 0
                     }
-                    val activePillBrush = if (isDark) {
-                        Brush.verticalGradient(
-                            listOf(
-                                primary.copy(alpha = 0.34f),
-                                primary.copy(alpha = 0.16f),
-                            ),
-                        )
-                    } else {
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.White.copy(alpha = 0.88f),
-                                primary.copy(alpha = 0.14f),
-                            ),
-                        )
-                    }
-                    val activeBorder = if (isDark) {
-                        Color.White.copy(alpha = 0.30f)
-                    } else {
-                        Color.White.copy(alpha = 0.96f)
-                    }
-                    val contentColor = if (selected) {
-                        primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    }
+                    val podBg by animateColorAsState(
+                        targetValue = if (isSelected) {
+                            Color.White
+                        } else {
+                            Color.White.copy(alpha = 0.10f)
+                        },
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        label = "dock_pod_bg",
+                    )
+                    val iconTint by animateColorAsState(
+                        targetValue = if (isSelected) {
+                            Color(0xFF141614)
+                        } else {
+                            Color.White.copy(alpha = 0.86f)
+                        },
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        label = "dock_pod_icon",
+                    )
+                    val podScale by animateFloatAsState(
+                        targetValue = if (isSelected) 1.0f else 0.96f,
+                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+                        label = "dock_pod_scale",
+                    )
 
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
+                    Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 54.dp)
-                            .clip(CircleShape)
-                            .then(
-                                if (selected) {
-                                    Modifier
-                                        .background(activePillBrush)
-                                        .border(1.dp, activeBorder, CircleShape)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .clickable { onSelectTab(index) }
-                            .padding(vertical = 6.dp, horizontal = 4.dp)
+                            .size(50.dp)
+                            .minimumInteractiveComponentSize()
+                            .graphicsLayer {
+                                scaleX = podScale
+                                scaleY = podScale
+                            }
+                            .semantics {
+                                contentDescription = label
+                                selected = isSelected
+                            }
                             .testTag(dest.tag),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        NavIconWithBadge(
-                            icon = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                            contentDescription = stringResource(dest.labelRes),
-                            badgeCount = badgeCount,
-                            tint = contentColor,
-                        )
-                        Text(
-                            text = stringResource(dest.labelRes),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = contentColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(CircleShape)
+                                .background(podBg)
+                                .border(
+                                    width = if (isSelected) 1.dp else 0.65.dp,
+                                    color = if (isSelected) Color.White else Color.White.copy(alpha = 0.08f),
+                                    shape = CircleShape,
+                                )
+                                .clickable(role = Role.Tab) { onSelectTab(index) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = dest.unselectedIcon,
+                                contentDescription = label,
+                                tint = iconTint,
+                                modifier = Modifier.size(23.dp),
+                            )
+                        }
+
+                        // Signature bright status dot on the selected white circle (or unread count pill/dot)
+                        if (isSelected) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = (-1).dp, y = 1.dp)
+                                    .size(if (badgeCount > 0) 16.dp else 10.dp)
+                                    .clip(CircleShape)
+                                    .background(activeAccentDot)
+                                    .border(1.5.dp, Color(0xFF1D1F1D), CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (badgeCount > 0) {
+                                    Text(
+                                        text = if (badgeCount > 9) "9+" else badgeCount.toString(),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                        ),
+                                        color = Color(0xFF111411),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        } else if (badgeCount > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .offset(x = (-2).dp, y = 2.dp)
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(activeAccentDot)
+                                    .border(1.dp, Color(0xFF1D1F1D), CircleShape),
+                            )
+                        }
                     }
                 }
             }

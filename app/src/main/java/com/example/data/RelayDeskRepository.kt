@@ -291,6 +291,16 @@ class RelayDeskRepository(
                 "draftBody" to lead.draftBody.take(15_000),
                 "sentMessageId" to lead.sentMessageId.take(300),
                 "apifyRunId" to lead.apifyRunId.take(128),
+                "stageNotes" to lead.stageNotes.take(1000),
+                "stageHistory" to lead.stageHistory.ifEmpty {
+                    listOf(
+                        com.example.engine.KanbanCsvExporter.formatHistoryEntry(
+                            stage = lead.kanbanStage,
+                            status = lead.statusEnum,
+                            detail = "Captured via ${lead.platformEnum.label}",
+                        )
+                    )
+                }.takeLast(50),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp(),
             )
