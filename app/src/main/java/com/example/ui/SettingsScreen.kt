@@ -63,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.data.AiModelInfo
 import com.example.data.AiProviderProfile
 import com.example.data.AiProviderType
 import com.example.data.AiTaskType
@@ -105,7 +106,7 @@ fun SettingsScreen(
     testingAiProviderId: String?,
     playgroundOutput: String,
     playgroundProviderUsed: String,
-    fetchedModels: List<String> = emptyList(),
+    fetchedModels: List<AiModelInfo> = emptyList(),
     isFetchingModels: Boolean = false,
     resumes: List<ResumeRecord>,
     cloudVaultMeta: EncryptedVault?,
@@ -127,6 +128,7 @@ fun SettingsScreen(
     onTestAiProvider: (String) -> Unit,
     onRemoveAiProvider: (String) -> Unit,
     onAssignTaskRoute: (AiTaskType, String) -> Unit,
+    onUseProviderEverywhere: (String) -> Unit = {},
     onRunPlayground: (String, String, String?) -> Unit,
     onUpdatePreferences: ((WorkspacePreferences) -> WorkspacePreferences) -> Unit,
     onSaveActorIds: (String, String, String, String, String) -> Unit,
@@ -186,31 +188,36 @@ fun SettingsScreen(
     val showVault = selectedCategory == SettingsCategory.ALL || selectedCategory == SettingsCategory.VAULT
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Sleek compact header (no nested Scaffold insets conflict when hosted in Tab 4)
+        // Sleek airy header with crisp dark/light contrast
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (showBackButton) {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("settings_back_button")) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            tint = MaterialTheme.colorScheme.onBackground,
+                        )
                     }
                 }
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         text = "Workspace Studio",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "Firebase · Multi-AI · API Keys · Appearance",
+                        text = "AI Engines · API Keys · Appearance",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -228,8 +235,8 @@ fun SettingsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 20.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             SettingsCategory.entries.forEach { cat ->
                 val icon = when (cat) {
@@ -255,10 +262,10 @@ fun SettingsScreen(
 
         HorizontalDivider()
 
-        val spacing = if (preferences.compactDensity) 12.dp else 16.dp
+        val spacing = if (preferences.compactDensity) 16.dp else 22.dp
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(spacing),
         ) {
             // 1. MULTI-AI STUDIO & LIVE FIREBASE CONNECTION HUB
@@ -285,6 +292,7 @@ fun SettingsScreen(
                         onTestAiProvider = onTestAiProvider,
                         onRemoveAiProvider = onRemoveAiProvider,
                         onAssignTaskRoute = onAssignTaskRoute,
+                        onUseProviderEverywhere = onUseProviderEverywhere,
                         onRunPlayground = onRunPlayground,
                     )
                 }
@@ -717,14 +725,15 @@ internal fun SettingsSectionCard(
     content: @Composable () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
-    RelayCard(verticalSpacing = 12.dp) {
+    RelayCard(verticalSpacing = 16.dp) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
             Text(
                 text = if (tokens.uppercaseSectionLabels) title.uppercase() else title,
+                color = MaterialTheme.colorScheme.onSurface,
                 style = if (tokens.monoSectionLabels) {
                     MaterialTheme.typography.titleSmall.copy(fontFamily = com.example.ui.theme.MonoFontFamily)
                 } else {

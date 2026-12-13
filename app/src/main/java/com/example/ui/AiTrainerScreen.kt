@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.Rule
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -144,21 +145,36 @@ fun AiTrainerScreen(
     onImportMcpLeads: () -> Unit = {},
     onClearMcpOutput: () -> Unit = {},
     onOpenApiKeysSettings: () -> Unit = {},
+    defaultEngineId: String = BUILT_IN_FIREBASE_AI_ID,
 ) {
     var activeTabIndex by rememberSaveable { mutableIntStateOf(0) }
-    var selectedEngineId by rememberSaveable { mutableStateOf(BUILT_IN_FIREBASE_AI_ID) }
     val enabledProviders = remember(aiProviders) {
         aiProviders.filter { it.enabled && it.apiKey.isNotBlank() }
     }
+    var selectedEngineId by rememberSaveable {
+        mutableStateOf(
+            defaultEngineId.takeIf { id ->
+                id == BUILT_IN_FIREBASE_AI_ID || enabledProviders.any { it.id == id }
+            } ?: enabledProviders.firstOrNull()?.id ?: BUILT_IN_FIREBASE_AI_ID
+        )
+    }
+    var userManuallyPickedEngine by rememberSaveable { mutableStateOf(false) }
     val primaryResume = remember(resumes, preferences.defaultResumeId) {
         resumes.firstOrNull { it.id == preferences.defaultResumeId }
             ?: resumes.firstOrNull { it.primaryResume }
             ?: resumes.firstOrNull()
     }
 
-    LaunchedEffect(enabledProviders) {
+    LaunchedEffect(enabledProviders, defaultEngineId) {
         if (selectedEngineId != BUILT_IN_FIREBASE_AI_ID && enabledProviders.none { it.id == selectedEngineId }) {
-            selectedEngineId = BUILT_IN_FIREBASE_AI_ID
+            selectedEngineId = enabledProviders.firstOrNull()?.id ?: BUILT_IN_FIREBASE_AI_ID
+        } else if (!userManuallyPickedEngine && selectedEngineId == BUILT_IN_FIREBASE_AI_ID) {
+            val preferred = defaultEngineId.takeIf { id ->
+                id != BUILT_IN_FIREBASE_AI_ID && enabledProviders.any { it.id == id }
+            } ?: enabledProviders.firstOrNull()?.id
+            if (preferred != null) {
+                selectedEngineId = preferred
+            }
         }
     }
 
@@ -171,17 +187,18 @@ fun AiTrainerScreen(
             .fillMaxSize()
             .background(if (hasAtmosphericBg) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.background),
     ) {
-        // Integrated Studio Header
+        // Integrated Studio Header (explicit onSurface contentColor for crisp Dark Mode)
         Surface(
             color = if (hasAtmosphericBg) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface,
             tonalElevation = if (hasAtmosphericBg) 0.dp else 1.dp,
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -207,11 +224,12 @@ fun AiTrainerScreen(
                                 modifier = Modifier.size(22.dp),
                             )
                         }
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = "AI Trainer & Brain",
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -226,7 +244,7 @@ fun AiTrainerScreen(
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         if (activeTabIndex == 0 && trainerMessages.size > 1) {
                             IconButton(
                                 onClick = onClearChat,
@@ -235,6 +253,7 @@ fun AiTrainerScreen(
                                 Icon(
                                     imageVector = Icons.Default.DeleteSweep,
                                     contentDescription = "Clear training chat",
+                                    tint = MaterialTheme.colorScheme.onSurface,
                                 )
                             }
                         }
@@ -251,7 +270,7 @@ fun AiTrainerScreen(
                     }
                 }
 
-                // Engine Selector Strip (Firebase AI + Connected Multi-AI Providers)
+                // Engine Selector Strip (Connected External Providers first + Built-in Firebase AI)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -259,23 +278,23 @@ fun AiTrainerScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FilterChip(
-                        selected = selectedEngineId == BUILT_IN_FIREBASE_AI_ID,
-                        onClick = { selectedEngineId = BUILT_IN_FIREBASE_AI_ID },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.AutoAwesome,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp),
-                            )
-                        },
-                        label = { Text("Firebase AI", style = MaterialTheme.typography.labelMedium) },
-                        modifier = Modifier.testTag("trainer_engine_firebase"),
-                    )
                     enabledProviders.forEach { provider ->
+                        val isSelected = selectedEngineId == provider.id
                         FilterChip(
-                            selected = selectedEngineId == provider.id,
-                            onClick = { selectedEngineId = provider.id },
+                            selected = isSelected,
+                            onClick = {
+                                userManuallyPickedEngine = true
+                                selectedEngineId = provider.id
+                            },
+                            leadingIcon = if (isSelected) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "Selected AI",
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                            } else null,
                             label = {
                                 Text(
                                     text = "${provider.label} · ${provider.effectiveModel}",
@@ -286,6 +305,22 @@ fun AiTrainerScreen(
                             modifier = Modifier.testTag("trainer_engine_${provider.id}"),
                         )
                     }
+                    FilterChip(
+                        selected = selectedEngineId == BUILT_IN_FIREBASE_AI_ID,
+                        onClick = {
+                            userManuallyPickedEngine = true
+                            selectedEngineId = BUILT_IN_FIREBASE_AI_ID
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (selectedEngineId == BUILT_IN_FIREBASE_AI_ID) Icons.Default.Check else Icons.Default.AutoAwesome,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        },
+                        label = { Text("Firebase AI", style = MaterialTheme.typography.labelMedium) },
+                        modifier = Modifier.testTag("trainer_engine_firebase"),
+                    )
                 }
             }
         }
@@ -293,8 +328,9 @@ fun AiTrainerScreen(
         // 4-Segment Studio Tabs
         PrimaryScrollableTabRow(
             selectedTabIndex = activeTabIndex,
-            edgePadding = 12.dp,
-            containerColor = if (tokens.isLiquidGlass) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surface,
+            edgePadding = 16.dp,
+            containerColor = if (hasAtmosphericBg) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface,
         ) {
             TrainerStudioTab.entries.forEachIndexed { idx, tab ->
                 val icon = when (tab) {

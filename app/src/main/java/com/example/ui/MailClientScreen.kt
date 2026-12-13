@@ -361,11 +361,12 @@ fun MailClientScreen(
                         Surface(
                             shape = RoundedCornerShape(28.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 10.dp)
-                                .height(50.dp),
+                                .padding(horizontal = 18.dp, vertical = 14.dp)
+                                .height(52.dp),
                         ) {
                             Row(
                                 modifier = Modifier
@@ -427,8 +428,8 @@ fun MailClientScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 14.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                .padding(horizontal = 18.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             MailFolder.entries.forEach { folder ->
                                 val badge = when (folder) {
@@ -451,7 +452,7 @@ fun MailClientScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 6.dp),
+                                .padding(horizontal = 20.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {

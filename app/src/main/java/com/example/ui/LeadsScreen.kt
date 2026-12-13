@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -158,6 +159,7 @@ fun LeadsScreen(
     var platformFilter by remember { mutableStateOf<JobSourcePlatform?>(null) }
     var statusFilter by remember { mutableStateOf<LeadStatus?>(null) }
 
+    var showFiltersAndTools by remember { mutableStateOf(false) }
     var showDirectLookupDialog by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var inspectingLead by remember { mutableStateOf<JobLead?>(null) }
@@ -238,14 +240,19 @@ fun LeadsScreen(
         }
     }
 
+    val activeFilterCount = (if (experienceFilter != ExperienceBandFilter.ALL) 1 else 0) +
+        (if (platformFilter != null) 1 else 0) +
+        (if (statusFilter != null) 1 else 0) +
+        (if (sortOption != SortOption.TOP_MATCH) 1 else 0)
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // 4 Dedicated Sections: Auto-Send Mails · Phone Numbers · Links & Forms · All
+        // Primary Section Switcher
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             val sectionTabs = listOf(
                 Triple("Auto-Send Mails (${readyLeads.size})", Icons.Default.Email, 0),
@@ -267,137 +274,165 @@ fun LeadsScreen(
             }
         }
 
-        // Job Profile Search input
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            placeholder = { Text("Filter by job profile, company, phone, email, or link...") },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            trailingIcon = {
-                if (searchQuery.isNotBlank()) {
-                    IconButton(onClick = { searchQuery = "" }) {
-                        Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
-                    }
-                }
-            },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .testTag("leads_search_input"),
-        )
-
-        // Filter Strip: Top Matched / Latest + Experience + Platform (Naukri / Indeed / LinkedIn)
+        // Clean Search + Collapsible Filters & Tools toggle (keeps top area calm and spacious)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = 20.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            listOf(SortOption.TOP_MATCH, SortOption.DATE).forEach { opt ->
-                FilterChip(
-                    selected = sortOption == opt,
-                    onClick = { sortOption = opt },
-                    shape = tokens.chipShape,
-                    label = { Text(opt.label) },
-                    modifier = Modifier.testTag("leads_sort_${opt.name.lowercase()}"),
-                )
-            }
-            ExperienceBandFilter.entries.forEach { exp ->
-                FilterChip(
-                    selected = experienceFilter == exp,
-                    onClick = { experienceFilter = exp },
-                    shape = tokens.chipShape,
-                    label = { Text(exp.label) },
-                    modifier = Modifier.testTag("leads_exp_${exp.name.lowercase()}"),
-                )
-            }
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search roles, companies, emails...") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                trailingIcon = {
+                    if (searchQuery.isNotBlank()) {
+                        IconButton(onClick = { searchQuery = "" }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("leads_search_input"),
+            )
             FilterChip(
-                selected = platformFilter == null,
-                onClick = { platformFilter = null },
+                selected = showFiltersAndTools || activeFilterCount > 0,
+                onClick = { showFiltersAndTools = !showFiltersAndTools },
                 shape = tokens.chipShape,
-                label = { Text("All Boards") },
+                label = {
+                    Text(
+                        if (activeFilterCount > 0) "Filters ($activeFilterCount)" else "Tools",
+                        maxLines = 1,
+                    )
+                },
+                modifier = Modifier.testTag("leads_toggle_filters_chip"),
             )
-            listOf(
-                JobSourcePlatform.NAUKRI_JOBS,
-                JobSourcePlatform.INDEED_JOBS,
-                JobSourcePlatform.LINKEDIN_JOBS,
-                JobSourcePlatform.LINKEDIN_POSTS,
-            ).forEach { platform ->
-                FilterChip(
-                    selected = platformFilter == platform,
-                    onClick = { platformFilter = if (platformFilter == platform) null else platform },
-                    shape = tokens.chipShape,
-                    label = { Text(platform.badgeLabel) },
-                )
-            }
         }
 
-        // Utility Actions Row (Direct Company Lookup, Find Missing Emails, Load Latest Run, Clear Leads)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            AssistChip(
-                onClick = { showDirectLookupDialog = true },
-                enabled = !isBusy,
-                label = { Text("Direct Lookup") },
-                leadingIcon = { Icon(Icons.Default.TravelExplore, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                modifier = Modifier.testTag("direct_company_lookup_chip"),
-            )
-            AssistChip(
-                onClick = onFindMissingEmails,
-                enabled = !isBusy,
-                label = { Text("Find Missing Emails") },
-                leadingIcon = { Icon(Icons.Default.FindInPage, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                modifier = Modifier.testTag("find_missing_emails_chip"),
-            )
-            AssistChip(
-                onClick = onLoadLatestRun,
-                enabled = !isBusy,
-                label = { Text("Load Latest Run") },
-                leadingIcon = { Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                modifier = Modifier.testTag("load_latest_run_chip"),
-            )
-            if (leads.isNotEmpty()) {
-                AssistChip(
-                    onClick = { showClearConfirm = true },
-                    enabled = !isBusy,
-                    label = { Text("Clear Leads") },
-                    leadingIcon = { Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    modifier = Modifier.testTag("clear_leads_chip"),
-                )
-            }
-        }
-
-        // Status filter chips on All tab
-        if (selectedSection == 3) {
-            Row(
+        // Collapsible Filters & Utility Actions
+        AnimatedVisibility(visible = showFiltersAndTools) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    .padding(top = 10.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(
-                    selected = statusFilter == null,
-                    onClick = { statusFilter = null },
-                    label = { Text("Any Status") },
-                )
-                LeadStatus.entries.forEach { st ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    listOf(SortOption.TOP_MATCH, SortOption.DATE).forEach { opt ->
+                        FilterChip(
+                            selected = sortOption == opt,
+                            onClick = { sortOption = opt },
+                            shape = tokens.chipShape,
+                            label = { Text(opt.label) },
+                            modifier = Modifier.testTag("leads_sort_${opt.name.lowercase()}"),
+                        )
+                    }
+                    ExperienceBandFilter.entries.forEach { exp ->
+                        FilterChip(
+                            selected = experienceFilter == exp,
+                            onClick = { experienceFilter = exp },
+                            shape = tokens.chipShape,
+                            label = { Text(exp.label) },
+                            modifier = Modifier.testTag("leads_exp_${exp.name.lowercase()}"),
+                        )
+                    }
                     FilterChip(
-                        selected = statusFilter == st,
-                        onClick = { statusFilter = if (statusFilter == st) null else st },
-                        label = { Text(st.label) },
+                        selected = platformFilter == null,
+                        onClick = { platformFilter = null },
+                        shape = tokens.chipShape,
+                        label = { Text("All Boards") },
                     )
+                    listOf(
+                        JobSourcePlatform.NAUKRI_JOBS,
+                        JobSourcePlatform.INDEED_JOBS,
+                        JobSourcePlatform.LINKEDIN_JOBS,
+                        JobSourcePlatform.LINKEDIN_POSTS,
+                    ).forEach { platform ->
+                        FilterChip(
+                            selected = platformFilter == platform,
+                            onClick = { platformFilter = if (platformFilter == platform) null else platform },
+                            shape = tokens.chipShape,
+                            label = { Text(platform.badgeLabel) },
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AssistChip(
+                        onClick = { showDirectLookupDialog = true },
+                        enabled = !isBusy,
+                        label = { Text("Direct Lookup") },
+                        leadingIcon = { Icon(Icons.Default.TravelExplore, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("direct_company_lookup_chip"),
+                    )
+                    AssistChip(
+                        onClick = onFindMissingEmails,
+                        enabled = !isBusy,
+                        label = { Text("Find Missing Emails") },
+                        leadingIcon = { Icon(Icons.Default.FindInPage, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("find_missing_emails_chip"),
+                    )
+                    AssistChip(
+                        onClick = onLoadLatestRun,
+                        enabled = !isBusy,
+                        label = { Text("Load Latest Run") },
+                        leadingIcon = { Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("load_latest_run_chip"),
+                    )
+                    if (leads.isNotEmpty()) {
+                        AssistChip(
+                            onClick = { showClearConfirm = true },
+                            enabled = !isBusy,
+                            label = { Text("Clear Leads") },
+                            leadingIcon = { Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                            modifier = Modifier.testTag("clear_leads_chip"),
+                        )
+                    }
+                }
+
+                if (selectedSection == 3) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilterChip(
+                            selected = statusFilter == null,
+                            onClick = { statusFilter = null },
+                            label = { Text("Any Status") },
+                        )
+                        LeadStatus.entries.forEach { st ->
+                            FilterChip(
+                                selected = statusFilter == st,
+                                onClick = { statusFilter = if (statusFilter == st) null else st },
+                                label = { Text(st.label) },
+                            )
+                        }
+                    }
                 }
             }
         }
+
+        Spacer(Modifier.height(8.dp))
 
         // Kanban Board vs Salary Analytics vs List Body
         if (selectedSection == 4) {
@@ -420,11 +455,11 @@ fun LeadsScreen(
                 onJumpToScraper = onJumpToScraper,
             )
         } else {
-            // Scrollable Section Body
+            // Scrollable Section Body with generous whitespace
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 // Section 0 Header: Auto-Send Mails Queue Controller
                 if (selectedSection == 0) {

@@ -82,10 +82,10 @@ fun SettingsGradientColorSection(
     )
     val activeDirection = GradientDirection.fromKey(preferences.gradientDirection)
 
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.Gradient,
@@ -321,11 +321,11 @@ private fun GradientPresetGrid(
     onSelectPreset: (GradientPreset) -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         presets.chunked(2).forEach { pair ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 pair.forEach { preset ->
                     val selected = activePresetKey.equals(preset.key, ignoreCase = true)
@@ -336,6 +336,7 @@ private fun GradientPresetGrid(
                         } else {
                             MaterialTheme.colorScheme.surfaceContainer
                         },
+                        contentColor = MaterialTheme.colorScheme.onSurface,
                         border = BorderStroke(
                             width = if (selected) 1.5.dp else 1.dp,
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
@@ -423,14 +424,15 @@ private fun CustomGradientEditor(
     Surface(
         shape = tokens.innerTileShape,
         color = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("custom_gradient_editor"),
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // 2-Stop vs 3-Stop Custom Switcher + Swap/Randomize
             Row(

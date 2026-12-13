@@ -151,7 +151,7 @@ fun OverviewScreen(
     val repliesCount = leads.count { it.statusEnum == LeadStatus.REPLIED }
     val careerPagesCount = leads.count { it.statusEnum == LeadStatus.CAREER_PAGE }
     val goalProgress = (sentToday.toFloat() / preferences.dailyGoal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-    val verticalGap = if (preferences.compactDensity) (tokens.sectionSpacing - 4.dp).coerceAtLeast(8.dp) else tokens.sectionSpacing
+    val verticalGap = if (preferences.compactDensity) (tokens.sectionSpacing - 2.dp).coerceAtLeast(14.dp) else (tokens.sectionSpacing + 4.dp)
     val firstName = preferences.senderFullName.trim().substringBefore(" ").ifBlank { "there" }
 
     val hasAtmosphericBackdrop = tokens.isLiquidGlass || LocalGlassSpec.current.enabled || LocalGradientSpec.current.showsBackdrop
@@ -159,16 +159,16 @@ fun OverviewScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(verticalGap),
     ) {
-        // 1. CLEAN EDITORIAL HEADER (No dark gradient box, no glowing AI-slop banner)
+        // 1. CLEAN EDITORIAL HEADER (Generous whitespace, crisp hierarchy)
         item(key = "home_header") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
                     text = "Hello, $firstName",
@@ -244,7 +244,7 @@ fun OverviewScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 AssistChip(
                     onClick = onOpenCoverLetterStudio,
@@ -317,7 +317,7 @@ fun OverviewScreen(
 
         // 3. DAILY GOAL & CLEAN METRICS OVERVIEW
         item(key = "home_metrics") {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 RelaySectionLabel(
                     title = "Today",
                     trailing = {
@@ -328,7 +328,7 @@ fun OverviewScreen(
                         )
                     },
                 )
-                RelayCard(verticalSpacing = 14.dp) {
+                RelayCard(verticalSpacing = 16.dp) {
                     LinearProgressIndicator(
                         progress = { goalProgress },
                         modifier = Modifier
@@ -338,7 +338,7 @@ fun OverviewScreen(
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         NativeMetricCell(
                             modifier = Modifier.weight(1f),

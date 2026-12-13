@@ -3,6 +3,7 @@ package com.example.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -10,7 +11,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +30,8 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -51,6 +53,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,13 +69,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.AiModelInfo
 import com.example.data.AiProviderProfile
 import com.example.data.AiProviderType
 import com.example.data.AiTaskType
 import com.example.data.BUILT_IN_FIREBASE_AI_ID
 import com.example.data.FirebaseHealthStatus
 import com.example.security.NetworkSecurityValidator
-import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.SemanticDanger
 import com.example.ui.theme.SemanticSuccess
 import com.example.ui.theme.SemanticWarning
@@ -97,7 +100,7 @@ fun SettingsAiStudioSection(
     isAiBusy: Boolean,
     playgroundOutput: String,
     playgroundProviderUsed: String,
-    fetchedModels: List<String> = emptyList(),
+    fetchedModels: List<AiModelInfo> = emptyList(),
     isFetchingModels: Boolean = false,
     onTestFirebaseConnection: () -> Unit,
     onAddAiProvider: (String, AiProviderType, String, String, String, String) -> Unit,
@@ -108,11 +111,13 @@ fun SettingsAiStudioSection(
     onTestAiProvider: (String) -> Unit,
     onRemoveAiProvider: (String) -> Unit,
     onAssignTaskRoute: (AiTaskType, String) -> Unit,
+    onUseProviderEverywhere: (String) -> Unit = {},
     onRunPlayground: (String, String, String?) -> Unit,
 ) {
     val context = LocalContext.current
 
-    // Add provider form state (rememberSaveable prevents resets on LazyColumn scroll/rotation)
+    // Add provider form state
+    var showFreeProvidersOnly by rememberSaveable { mutableStateOf(true) }
     var selectedTypeName by rememberSaveable { mutableStateOf(AiProviderType.GEMINI_API.name) }
     val selectedType = AiProviderType.fromRaw(selectedTypeName)
     var label by rememberSaveable { mutableStateOf("") }
@@ -121,7 +126,7 @@ fun SettingsAiStudioSection(
     var modelName by rememberSaveable { mutableStateOf(selectedType.defaultModel) }
     var baseUrl by rememberSaveable { mutableStateOf(selectedType.defaultBaseUrl) }
     var persona by rememberSaveable { mutableStateOf("") }
-    var fetchedTargetTypeName by rememberSaveable { mutableStateOf(AiProviderType.GEMINI_API.name) }
+    var fetchedTargetTypeName by rememberSaveable { mutableStateOf("") }
 
     // Inline edit state for existing provider cards
     var editingProviderId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -130,195 +135,181 @@ fun SettingsAiStudioSection(
     var editBaseUrl by rememberSaveable { mutableStateOf("") }
     var editPersona by rememberSaveable { mutableStateOf("") }
 
-    // Playground state
+    // Collapsible sections to keep workspace calm and uncrowded
+    var showTaskRouter by rememberSaveable { mutableStateOf(false) }
+    var showPlayground by rememberSaveable { mutableStateOf(false) }
+
+    // Playground state (auto-defaults to active routed or first connected provider)
+    val enabledExternal = remember(aiProviders) {
+        aiProviders.filter { it.enabled && it.apiKey.isNotBlank() }
+    }
     var playgroundMode by remember { mutableStateOf(PLAYGROUND_PRESETS.first().first) }
     var playgroundPrompt by remember { mutableStateOf("") }
-    var playgroundEngineId by remember { mutableStateOf(BUILT_IN_FIREBASE_AI_ID) }
+    var playgroundEngineId by remember {
+        mutableStateOf(
+            aiTaskRouting[AiTaskType.PLAYGROUND_RESEARCH.name]
+                ?.takeIf { id -> id == BUILT_IN_FIREBASE_AI_ID || enabledExternal.any { it.id == id } }
+                ?: enabledExternal.firstOrNull()?.id
+                ?: BUILT_IN_FIREBASE_AI_ID
+        )
+    }
+    LaunchedEffect(enabledExternal) {
+        if (playgroundEngineId != BUILT_IN_FIREBASE_AI_ID && enabledExternal.none { it.id == playgroundEngineId }) {
+            playgroundEngineId = enabledExternal.firstOrNull()?.id ?: BUILT_IN_FIREBASE_AI_ID
+        }
+    }
 
-    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        // 1. LIVE FIREBASE CONNECTION & DIAGNOSTICS CARD
+    val freeProviderCount = remember { AiProviderType.entries.count { it.hasFreeTier } }
+    val visibleProviderTypes = remember(showFreeProvidersOnly) {
+        if (showFreeProvidersOnly) AiProviderType.entries.filter { it.hasFreeTier } else AiProviderType.entries
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+        // 1. COMPACT CLOUD STATUS ROW
         Surface(
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(
                 1.dp,
-                if (firebaseHealth?.connected == true) SemanticSuccess.copy(alpha = 0.45f)
-                else MaterialTheme.colorScheme.outlineVariant
+                if (firebaseHealth?.connected == true) SemanticSuccess.copy(alpha = 0.4f)
+                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
             ),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("firebase_connection_card"),
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.weight(1f),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = (if (firebaseHealth?.connected == true) SemanticSuccess else SemanticWarning).copy(alpha = 0.15f),
+                        modifier = Modifier.size(40.dp),
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = (if (firebaseHealth?.connected == true) SemanticSuccess else SemanticWarning).copy(alpha = 0.14f),
-                            modifier = Modifier.size(40.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.CloudDone,
-                                    contentDescription = null,
-                                    tint = if (firebaseHealth?.connected == true) SemanticSuccess else SemanticWarning,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                            }
-                        }
-                        Column {
-                            Text(
-                                text = "Firebase Cloud Connection",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = when {
-                                    isFirebaseTesting -> "Verifying live Firestore round-trip..."
-                                    firebaseHealth?.connected == true -> "Connected · ${firebaseHealth.latencyMs}ms · $ownerEmail"
-                                    !firebaseHealth?.errorMessage.isNullOrBlank() -> firebaseHealth.errorMessage
-                                    else -> "Ready · Tap Ping to verify live sync"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (firebaseHealth?.connected == true) SemanticSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.CloudDone,
+                                contentDescription = null,
+                                tint = if (firebaseHealth?.connected == true) SemanticSuccess else SemanticWarning,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
-
-                    FilledTonalButton(
-                        onClick = onTestFirebaseConnection,
-                        enabled = !isFirebaseTesting,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("ping_firebase_button"),
-                    ) {
-                        if (isFirebaseTesting) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Ping")
-                        }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Firebase Sync",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = when {
+                                isFirebaseTesting -> "Checking connection..."
+                                firebaseHealth?.connected == true -> "Live · ${firebaseHealth.latencyMs}ms · $ownerEmail"
+                                !firebaseHealth?.errorMessage.isNullOrBlank() -> firebaseHealth.errorMessage
+                                else -> "Ready · $ownerEmail"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (firebaseHealth?.connected == true) SemanticSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                FilledTonalButton(
+                    onClick = onTestFirebaseConnection,
+                    enabled = !isFirebaseTesting,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("ping_firebase_button"),
                 ) {
-                    BadgePill(
-                        text = "Auth: Google Owner",
-                        containerColor = SemanticSuccess.copy(alpha = 0.13f),
-                        contentColor = SemanticSuccess,
-                    )
-                    BadgePill(
-                        text = if (firebaseHealth?.connected == true) "Firestore: Live Sync" else "Firestore: Configured",
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                    BadgePill(
-                        text = "Firebase AI Logic: Active",
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                }
-
-                if (firebaseHealth?.projectId?.isNotBlank() == true) {
-                    Text(
-                        text = "Project: ${firebaseHealth.projectId}  ·  DB: ${firebaseHealth.databaseId.take(26)}...",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (isFirebaseTesting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Ping")
+                    }
                 }
             }
         }
 
-        // 2. MULTI-AI API PROVIDERS MANAGER
-        SettingsSectionCard(title = "Multi-AI API Studio (${aiProviders.size + 1} Engines)", icon = Icons.Default.Hub) {
-            Text(
-                text = "Connect multiple AI APIs (Google Gemini, Groq, OpenRouter, OpenAI, Claude, DeepSeek, or custom OpenAI endpoints). Keys stay encrypted in Android Keystore and sync with your Cloud Vault.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            // Always-on built-in Firebase AI card
-            Surface(
-                shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(SemanticSuccess)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Built-in Firebase AI Logic (Default Fallback)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "gemini-4-hydrogen + gemini-3.5-flash-lite · Zero API key needed",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    BadgePill(
-                        text = "Built-in",
-                        containerColor = SemanticSuccess.copy(alpha = 0.14f),
-                        contentColor = SemanticSuccess,
-                    )
-                }
+        // 2. CONNECTED AI ENGINES + ADD NEW FREE/PAID AI PROVIDER
+        SettingsSectionCard(title = "Connected AI Engines (${aiProviders.size})", icon = Icons.Default.Hub) {
+            if (aiProviders.isEmpty()) {
+                Text(
+                    text = "Connect any free AI API below (Google Gemini, Groq, OpenRouter, Cerebras, SambaNova, Mistral, GitHub Models, and more). Your keys stay encrypted on device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
 
-            // User-added AI provider cards
+            // Connected provider cards
             aiProviders.forEach { profile ->
                 val isTestingThis = testingAiProviderId == profile.id
                 val isEditingThis = editingProviderId == profile.id
+                val isDefaultEverywhere = AiTaskType.entries.all { aiTaskRouting[it.name] == profile.id }
                 val normalizedSavedModel = NetworkSecurityValidator.normalizeModelIdentifier(
                     rawModel = profile.effectiveModel,
                     providerType = profile.providerType,
                 )
+
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(
+                        width = if (isDefaultEverywhere && profile.enabled) 1.5.dp else 1.dp,
+                        color = if (isDefaultEverywhere && profile.enabled) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                        },
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = profile.label,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = profile.label,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (isDefaultEverywhere && profile.enabled) {
+                                        BadgePill(
+                                            text = "Default",
+                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        )
+                                    }
+                                }
                                 Text(
                                     text = "${profile.typeEnum.label} · ${normalizedSavedModel.ifBlank { profile.effectiveModel }}",
                                     style = MaterialTheme.typography.bodySmall,
@@ -352,10 +343,7 @@ fun SettingsAiStudioSection(
                             val editValidation = NetworkSecurityValidator.validateModelIdentifier(
                                 editNormalized.ifBlank { profile.typeEnum.defaultModel }
                             )
-                            val editSuggested = (
-                                (if (fetchedTargetTypeName == profile.providerType) fetchedModels else emptyList()) +
-                                    profile.typeEnum.suggestedModels
-                                ).distinct()
+                            val isLiveForEdit = fetchedTargetTypeName == profile.providerType && fetchedModels.isNotEmpty()
 
                             HorizontalDivider()
                             OutlinedTextField(
@@ -375,56 +363,38 @@ fun SettingsAiStudioSection(
                                     onValueChange = { editModel = it },
                                     label = { Text("Model ID") },
                                     isError = editModel.isNotBlank() && editValidation.isFailure,
-                                    supportingText = {
-                                        when {
-                                            editModel.isNotBlank() && editValidation.isFailure -> Text(
-                                                editValidation.exceptionOrNull()?.localizedMessage ?: "Invalid model ID",
-                                                color = SemanticDanger,
-                                            )
-                                            editModel.isNotBlank() && editNormalized != editModel.trim() -> Text(
-                                                "Saves as API ID: $editNormalized",
-                                                color = MaterialTheme.colorScheme.primary,
-                                            )
-                                            else -> Text("Tap a preset chip below or enter an ID")
-                                        }
-                                    },
                                     singleLine = true,
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("edit_ai_provider_model_${profile.id}"),
                                 )
-                                OutlinedButton(
+                                FilledTonalButton(
                                     onClick = {
                                         fetchedTargetTypeName = profile.providerType
                                         onFetchModels(profile.typeEnum, profile.apiKey, editBaseUrl)
                                     },
-                                    enabled = !isFetchingModels && profile.apiKey.isNotBlank(),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp),
+                                    enabled = !isFetchingModels && (profile.apiKey.isNotBlank() || profile.typeEnum.supportsPublicModelCatalog),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
                                     modifier = Modifier.padding(top = 6.dp),
                                 ) {
                                     if (isFetchingModels && fetchedTargetTypeName == profile.providerType) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                     } else {
-                                        Icon(Icons.Default.Refresh, contentDescription = "Fetch models", modifier = Modifier.size(16.dp))
+                                        Icon(Icons.Default.Refresh, contentDescription = "Fetch live models", modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Fetch")
+                                        Text("Live")
                                     }
                                 }
                             }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                editSuggested.forEach { candidateId ->
-                                    FilterChip(
-                                        selected = editNormalized.equals(candidateId, ignoreCase = true),
-                                        onClick = { editModel = candidateId },
-                                        label = { Text(candidateId, style = MaterialTheme.typography.labelSmall) },
-                                    )
-                                }
-                            }
+
+                            LiveModelCatalogPicker(
+                                providerType = profile.typeEnum,
+                                selectedModelId = editNormalized,
+                                liveModels = if (isLiveForEdit) fetchedModels else emptyList(),
+                                isLiveCatalogLoaded = isLiveForEdit,
+                                onSelectModel = { editModel = it },
+                            )
+
                             if (profile.typeEnum == AiProviderType.CUSTOM_OPENAI || profile.typeEnum == AiProviderType.OPENROUTER) {
                                 OutlinedTextField(
                                     value = editBaseUrl,
@@ -434,21 +404,12 @@ fun SettingsAiStudioSection(
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
-                            OutlinedTextField(
-                                value = editPersona,
-                                onValueChange = { editPersona = it },
-                                label = { Text("Optional Role / Tone Instruction") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                TextButton(onClick = { editingProviderId = null }) {
-                                    Text("Cancel")
-                                }
+                                TextButton(onClick = { editingProviderId = null }) { Text("Cancel") }
                                 Spacer(Modifier.width(8.dp))
                                 Button(
                                     onClick = {
@@ -461,33 +422,38 @@ fun SettingsAiStudioSection(
                                 ) {
                                     Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Save & Retest")
+                                    Text("Save & Test")
                                 }
                             }
                         }
 
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             OutlinedButton(
                                 onClick = { onTestAiProvider(profile.id) },
                                 enabled = !isTestingThis,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
                                 if (isTestingThis) {
                                     CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Testing...")
+                                    Text("Testing")
                                 } else {
-                                    Text("Test Key")
+                                    Text("Test")
                                 }
                             }
-                            BadgePill(
-                                text = if (profile.enabled) "Active" else "Paused",
-                                containerColor = if (profile.enabled) SemanticSuccess.copy(alpha = 0.13f) else MaterialTheme.colorScheme.surfaceVariant,
-                                contentColor = if (profile.enabled) SemanticSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            if (profile.enabled && !isDefaultEverywhere) {
+                                FilledTonalButton(
+                                    onClick = { onUseProviderEverywhere(profile.id) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier.testTag("use_everywhere_${profile.id}"),
+                                ) {
+                                    Text("Use Everywhere")
+                                }
+                            }
                             Spacer(Modifier.weight(1f))
                             IconButton(
                                 onClick = {
@@ -516,18 +482,56 @@ fun SettingsAiStudioSection(
                 }
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
-            Text("Add New AI Provider", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            // ADD NEW AI PROVIDER HEADER + FREE/ALL FILTER
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Add New AI Provider",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = showFreeProvidersOnly,
+                    onClick = {
+                        showFreeProvidersOnly = true
+                        if (!selectedType.hasFreeTier) {
+                            selectedTypeName = AiProviderType.GEMINI_API.name
+                            modelName = AiProviderType.GEMINI_API.defaultModel
+                            baseUrl = AiProviderType.GEMINI_API.defaultBaseUrl
+                            onClearFetchedModels()
+                        }
+                    },
+                    label = { Text("Free APIs ($freeProviderCount)") },
+                    modifier = Modifier.testTag("provider_filter_free_only"),
+                )
+                FilterChip(
+                    selected = !showFreeProvidersOnly,
+                    onClick = { showFreeProvidersOnly = false },
+                    label = { Text("All Providers (${AiProviderType.entries.size})") },
+                    modifier = Modifier.testTag("provider_filter_all"),
+                )
+            }
 
             // Provider preset chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                AiProviderType.entries.forEach { type ->
+                visibleProviderTypes.forEach { type ->
                     FilterChip(
                         selected = selectedType == type,
                         onClick = {
@@ -535,26 +539,29 @@ fun SettingsAiStudioSection(
                                 selectedTypeName = type.name
                                 modelName = type.defaultModel
                                 baseUrl = type.defaultBaseUrl
+                                fetchedTargetTypeName = ""
                                 onClearFetchedModels()
                             }
                         },
-                        label = { Text(type.label) },
+                        label = {
+                            Text(
+                                text = if (type.hasFreeTier) "${type.label} · Free" else type.label,
+                                maxLines = 1,
+                            )
+                        },
                         modifier = Modifier.testTag("ai_provider_type_${type.name.lowercase()}"),
                     )
                 }
             }
 
-            Text(
-                text = selectedType.freeTierNote,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
+            // Direct Website Link + Step-by-Step Setup Instructions Card
+            ProviderSetupGuideCard(providerType = selectedType)
 
             OutlinedTextField(
                 value = label,
                 onValueChange = { label = it },
-                label = { Text("Custom Name") },
-                placeholder = { Text("e.g. Fast Groq Writer / Claude Pro") },
+                label = { Text("Custom Name (optional)") },
+                placeholder = { Text("e.g. My Free Groq / Gemini Key") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -565,7 +572,7 @@ fun SettingsAiStudioSection(
                 value = apiKey,
                 onValueChange = { apiKey = it },
                 label = { Text("${selectedType.label} API Key") },
-                placeholder = { Text("Paste API key (auto-cleans Bearer/quotes)") },
+                placeholder = { Text("Paste API key here") },
                 singleLine = true,
                 visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
@@ -589,16 +596,20 @@ fun SettingsAiStudioSection(
                 normalizedPreview.ifBlank { selectedType.defaultModel }
             )
             val hasSavedKeyForType = aiProviders.any { it.typeEnum == selectedType && it.apiKey.isNotBlank() }
+            val canFetchLive = !isFetchingModels && (
+                apiKey.isNotBlank() || hasSavedKeyForType || selectedType.supportsPublicModelCatalog
+            )
+            val isLiveForAdd = fetchedTargetTypeName == selectedType.name && fetchedModels.isNotEmpty()
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.Top,
             ) {
                 OutlinedTextField(
                     value = modelName,
                     onValueChange = { modelName = it },
-                    label = { Text("Model ID") },
+                    label = { Text("Selected Model ID") },
                     placeholder = { Text(selectedType.defaultModel) },
                     isError = modelName.isNotBlank() && modelValidation.isFailure,
                     supportingText = {
@@ -608,10 +619,10 @@ fun SettingsAiStudioSection(
                                 color = SemanticDanger,
                             )
                             modelName.isNotBlank() && normalizedPreview != modelName.trim() -> Text(
-                                "Saves as API ID: $normalizedPreview",
+                                "Saves as: $normalizedPreview",
                                 color = MaterialTheme.colorScheme.primary,
                             )
-                            else -> Text("Pick a chip below or type any API model ID")
+                            else -> Text("Pick a verified model below or tap Fetch Live")
                         }
                     },
                     singleLine = true,
@@ -624,8 +635,8 @@ fun SettingsAiStudioSection(
                         fetchedTargetTypeName = selectedType.name
                         onFetchModels(selectedType, apiKey, baseUrl)
                     },
-                    enabled = !isFetchingModels && (apiKey.isNotBlank() || hasSavedKeyForType),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 14.dp),
+                    enabled = canFetchLive,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                     modifier = Modifier
                         .padding(top = 6.dp)
                         .testTag("fetch_ai_models_button"),
@@ -634,32 +645,20 @@ fun SettingsAiStudioSection(
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Fetch Models")
+                        Spacer(Modifier.width(6.dp))
+                        Text("Fetch Live")
                     }
                 }
             }
 
-            // One-tap suggested + live-fetched model ID chips
-            val combinedModels = (
-                (if (fetchedTargetTypeName == selectedType.name) fetchedModels else emptyList()) +
-                    selectedType.suggestedModels
-                ).distinct()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                combinedModels.forEach { candidateId ->
-                    FilterChip(
-                        selected = normalizedPreview.equals(candidateId, ignoreCase = true),
-                        onClick = { modelName = candidateId },
-                        label = { Text(candidateId, style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("model_chip_${candidateId.replace('/', '_')}"),
-                    )
-                }
-            }
+            // Live Verified Model Catalog with Free / Paid / All Filter & Search
+            LiveModelCatalogPicker(
+                providerType = selectedType,
+                selectedModelId = normalizedPreview,
+                liveModels = if (isLiveForAdd) fetchedModels else emptyList(),
+                isLiveCatalogLoaded = isLiveForAdd,
+                onSelectModel = { modelName = it },
+            )
 
             if (selectedType == AiProviderType.CUSTOM_OPENAI || selectedType == AiProviderType.OPENROUTER) {
                 OutlinedTextField(
@@ -670,15 +669,6 @@ fun SettingsAiStudioSection(
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
-
-            OutlinedTextField(
-                value = persona,
-                onValueChange = { persona = it },
-                label = { Text("Optional Role / Tone Instruction") },
-                placeholder = { Text("e.g. Concise startup tone, emphasize design systems") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
 
             Button(
                 onClick = {
@@ -697,180 +687,210 @@ fun SettingsAiStudioSection(
             ) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Encrypt, Save & Test AI Provider")
+                Text("Save & Test AI Provider")
             }
         }
 
-        // 3. TASK-TO-AI ROUTER (Assign different AIs to different jobs)
+        // 3. COLLAPSIBLE TASK-TO-AI ROUTER (keeps Settings uncluttered)
         SettingsSectionCard(title = "Task-to-AI Router", icon = Icons.Default.Route) {
-            Text(
-                text = "Choose which AI handles each job inside RelayDesk. If an external provider hits rate limits, RelayDesk fails over to Built-in Firebase AI automatically.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            val enabledExternal = aiProviders.filter { it.enabled && it.apiKey.isNotBlank() }
-
-            AiTaskType.entries.forEach { task ->
-                val assignedId = aiTaskRouting[task.name] ?: BUILT_IN_FIREBASE_AI_ID
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = task.label,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Assign specific AI providers to Outreach, Mail Replies, Resume Analysis & Prompts.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = { showTaskRouter = !showTaskRouter }) {
+                    Text(if (showTaskRouter) "Hide" else "Configure")
+                    Icon(
+                        imageVector = if (showTaskRouter) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
                     )
-                    Text(
-                        text = task.description,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        FilterChip(
-                            selected = assignedId == BUILT_IN_FIREBASE_AI_ID,
-                            onClick = { onAssignTaskRoute(task, BUILT_IN_FIREBASE_AI_ID) },
-                            label = { Text("Firebase AI") },
-                        )
-                        enabledExternal.forEach { prov ->
-                            FilterChip(
-                                selected = assignedId == prov.id,
-                                onClick = { onAssignTaskRoute(task, prov.id) },
-                                label = { Text(prov.label) },
+                }
+            }
+
+            AnimatedVisibility(visible = showTaskRouter) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    AiTaskType.entries.forEach { task ->
+                        val assignedId = aiTaskRouting[task.name] ?: BUILT_IN_FIREBASE_AI_ID
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = task.label,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
                             )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilterChip(
+                                    selected = assignedId == BUILT_IN_FIREBASE_AI_ID,
+                                    onClick = { onAssignTaskRoute(task, BUILT_IN_FIREBASE_AI_ID) },
+                                    label = { Text("Firebase AI") },
+                                )
+                                enabledExternal.forEach { prov ->
+                                    FilterChip(
+                                        selected = assignedId == prov.id,
+                                        onClick = { onAssignTaskRoute(task, prov.id) },
+                                        label = { Text(prov.label) },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 4. MULTI-AI LIVE PLAYGROUND (Run any AI for research, pitches, interview prep, resume polish)
-        SettingsSectionCard(title = "Multi-AI Copilot Playground", icon = Icons.Default.AutoAwesome) {
-            Text(
-                text = "Test or run any connected AI engine right here for company research, cold pitches, interview prep, or resume rewrites.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-
-            // Quick Task Presets
+        // 4. COLLAPSIBLE QUICK AI PLAYGROUND
+        SettingsSectionCard(title = "Quick AI Playground", icon = Icons.Default.AutoAwesome) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                PLAYGROUND_PRESETS.forEach { (presetTitle, presetStarter) ->
-                    FilterChip(
-                        selected = playgroundMode == presetTitle,
-                        onClick = {
-                            playgroundMode = presetTitle
-                            if (playgroundPrompt.isBlank() || PLAYGROUND_PRESETS.any { playgroundPrompt == it.second }) {
-                                playgroundPrompt = presetStarter
-                            }
-                        },
-                        label = { Text(presetTitle) },
-                    )
-                }
-            }
-
-            // Engine picker
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                FilterChip(
-                    selected = playgroundEngineId == BUILT_IN_FIREBASE_AI_ID,
-                    onClick = { playgroundEngineId = BUILT_IN_FIREBASE_AI_ID },
-                    label = { Text("Firebase AI") },
+                Text(
+                    text = "Run quick prompts against any connected AI engine.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
                 )
-                aiProviders.filter { it.enabled }.forEach { prov ->
-                    FilterChip(
-                        selected = playgroundEngineId == prov.id,
-                        onClick = { playgroundEngineId = prov.id },
-                        label = { Text(prov.label) },
-                    )
-                }
-            }
-
-            OutlinedTextField(
-                value = playgroundPrompt,
-                onValueChange = { playgroundPrompt = it },
-                label = { Text("Prompt for $playgroundMode") },
-                placeholder = { Text("e.g. Research Razorpay Product Designer role & write 3 talking points") },
-                minLines = 3,
-                maxLines = 6,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("ai_playground_prompt_input"),
-            )
-
-            Button(
-                onClick = { onRunPlayground(playgroundPrompt, playgroundMode, playgroundEngineId) },
-                enabled = !isAiBusy && playgroundPrompt.isNotBlank(),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("run_ai_playground_button"),
-            ) {
-                if (isAiBusy) {
-                    CircularProgressIndicator(
+                TextButton(onClick = { showPlayground = !showPlayground }) {
+                    Text(if (showPlayground) "Hide" else "Open")
+                    Icon(
+                        imageVector = if (showPlayground) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
                         modifier = Modifier.size(18.dp),
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Text("Generating...")
-                } else {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Run AI Task")
                 }
             }
 
-            if (playgroundOutput.isNotBlank()) {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+            AnimatedVisibility(visible = showPlayground) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = playgroundProviderUsed.ifBlank { "AI Output" },
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            IconButton(
+                        PLAYGROUND_PRESETS.forEach { (presetTitle, presetStarter) ->
+                            FilterChip(
+                                selected = playgroundMode == presetTitle,
                                 onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("RelayDesk AI Output", playgroundOutput))
+                                    playgroundMode = presetTitle
+                                    if (playgroundPrompt.isBlank() || PLAYGROUND_PRESETS.any { playgroundPrompt == it.second }) {
+                                        playgroundPrompt = presetStarter
+                                    }
                                 },
-                            ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy AI response", modifier = Modifier.size(18.dp))
-                            }
-                        }
-                        SelectionContainer {
-                            Text(
-                                text = playgroundOutput,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
+                                label = { Text(presetTitle) },
                             )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        enabledExternal.forEach { prov ->
+                            FilterChip(
+                                selected = playgroundEngineId == prov.id,
+                                onClick = { playgroundEngineId = prov.id },
+                                label = { Text(prov.label) },
+                            )
+                        }
+                        FilterChip(
+                            selected = playgroundEngineId == BUILT_IN_FIREBASE_AI_ID,
+                            onClick = { playgroundEngineId = BUILT_IN_FIREBASE_AI_ID },
+                            label = { Text("Firebase AI") },
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = playgroundPrompt,
+                        onValueChange = { playgroundPrompt = it },
+                        label = { Text("Prompt for $playgroundMode") },
+                        minLines = 3,
+                        maxLines = 6,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ai_playground_prompt_input"),
+                    )
+
+                    Button(
+                        onClick = { onRunPlayground(playgroundPrompt, playgroundMode, playgroundEngineId) },
+                        enabled = !isAiBusy && playgroundPrompt.isNotBlank(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("run_ai_playground_button"),
+                    ) {
+                        if (isAiBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Generating...")
+                        } else {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Run AI Task")
+                        }
+                    }
+
+                    if (playgroundOutput.isNotBlank()) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = playgroundProviderUsed.ifBlank { "AI Output" },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("RelayDesk AI Output", playgroundOutput))
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy AI response", modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                                SelectionContainer {
+                                    Text(
+                                        text = playgroundOutput,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
                         }
                     }
                 }

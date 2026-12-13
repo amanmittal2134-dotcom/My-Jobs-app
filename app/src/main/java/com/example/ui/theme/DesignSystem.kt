@@ -20,11 +20,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -154,8 +156,8 @@ fun designTokensFor(style: UiStyle): RelayDeskDesignTokens = when (style) {
         cardBorderWidth = 0.dp,
         cardBorderAlpha = 0f,
         useTonalCards = true,
-        cardPadding = 18.dp,
-        sectionSpacing = 14.dp,
+        cardPadding = 20.dp,
+        sectionSpacing = 20.dp,
         uppercaseSectionLabels = false,
         monoSectionLabels = false,
         navBarTopBorder = false,
@@ -169,8 +171,8 @@ fun designTokensFor(style: UiStyle): RelayDeskDesignTokens = when (style) {
         cardBorderWidth = 1.15.dp,
         cardBorderAlpha = 0.72f,
         useTonalCards = false,
-        cardPadding = 18.dp,
-        sectionSpacing = 14.dp,
+        cardPadding = 20.dp,
+        sectionSpacing = 20.dp,
         uppercaseSectionLabels = false,
         monoSectionLabels = false,
         navBarTopBorder = false,
@@ -178,30 +180,30 @@ fun designTokensFor(style: UiStyle): RelayDeskDesignTokens = when (style) {
     )
     UiStyle.CUPERTINO_MINIMAL -> RelayDeskDesignTokens(
         style = style,
-        cardShape = RoundedCornerShape(14.dp),
-        innerTileShape = RoundedCornerShape(10.dp),
+        cardShape = RoundedCornerShape(16.dp),
+        innerTileShape = RoundedCornerShape(12.dp),
         buttonShape = RoundedCornerShape(12.dp),
         chipShape = RoundedCornerShape(10.dp),
         cardBorderWidth = 0.5.dp,
         cardBorderAlpha = 0.55f,
         useTonalCards = false,
-        cardPadding = 16.dp,
-        sectionSpacing = 14.dp,
+        cardPadding = 20.dp,
+        sectionSpacing = 20.dp,
         uppercaseSectionLabels = true,
         monoSectionLabels = false,
         navBarTopBorder = true,
     )
     UiStyle.LINEAR_CRAFT -> RelayDeskDesignTokens(
         style = style,
-        cardShape = RoundedCornerShape(10.dp),
+        cardShape = RoundedCornerShape(12.dp),
         innerTileShape = RoundedCornerShape(8.dp),
         buttonShape = RoundedCornerShape(8.dp),
         chipShape = RoundedCornerShape(6.dp),
         cardBorderWidth = 0.75.dp,
         cardBorderAlpha = 0.85f,
         useTonalCards = false,
-        cardPadding = 15.dp,
-        sectionSpacing = 12.dp,
+        cardPadding = 18.dp,
+        sectionSpacing = 18.dp,
         uppercaseSectionLabels = false,
         monoSectionLabels = false,
         navBarTopBorder = true,
@@ -215,23 +217,23 @@ fun designTokensFor(style: UiStyle): RelayDeskDesignTokens = when (style) {
         cardBorderWidth = 1.dp,
         cardBorderAlpha = 1f,
         useTonalCards = false,
-        cardPadding = 16.dp,
-        sectionSpacing = 12.dp,
+        cardPadding = 20.dp,
+        sectionSpacing = 18.dp,
         uppercaseSectionLabels = true,
         monoSectionLabels = true,
         navBarTopBorder = true,
     )
     UiStyle.EDITORIAL_PAPER -> RelayDeskDesignTokens(
         style = style,
-        cardShape = RoundedCornerShape(18.dp),
-        innerTileShape = RoundedCornerShape(12.dp),
+        cardShape = RoundedCornerShape(20.dp),
+        innerTileShape = RoundedCornerShape(14.dp),
         buttonShape = RoundedCornerShape(14.dp),
         chipShape = RoundedCornerShape(12.dp),
         cardBorderWidth = 0.dp,
         cardBorderAlpha = 0f,
         useTonalCards = true,
-        cardPadding = 18.dp,
-        sectionSpacing = 16.dp,
+        cardPadding = 22.dp,
+        sectionSpacing = 22.dp,
         uppercaseSectionLabels = false,
         monoSectionLabels = false,
         navBarTopBorder = false,
@@ -762,8 +764,10 @@ fun LiquidGlassContainer(
                 ),
         )
 
-        // Layer 4: Unblurred, crisp foreground content
-        content()
+        // Layer 4: Unblurred, crisp foreground content with explicit high-contrast contentColor
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+            content()
+        }
     }
 }
 
@@ -800,6 +804,7 @@ fun FrostedGlassTile(
                 onClick = onClick,
                 shape = shape,
                 color = fallbackColor,
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 border = fallbackBorder,
                 modifier = modifier,
             ) {
@@ -809,6 +814,7 @@ fun FrostedGlassTile(
             Surface(
                 shape = shape,
                 color = fallbackColor,
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 border = fallbackBorder,
                 modifier = modifier,
             ) {
@@ -873,7 +879,9 @@ fun FrostedGlassTile(
                 }
             ),
     ) {
-        content()
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+            content()
+        }
     }
 }
 
@@ -892,7 +900,7 @@ fun RelayCard(
     highlighted: Boolean = false,
     containerColor: Color? = null,
     contentPadding: PaddingValues? = null,
-    verticalSpacing: Dp = 12.dp,
+    verticalSpacing: Dp = 14.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
@@ -954,6 +962,7 @@ fun RelayCard(
     Surface(
         shape = tokens.cardShape,
         color = resolvedColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = resolvedBorder,
         modifier = modifier.fillMaxWidth(),
     ) {

@@ -8,11 +8,13 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.data.AiModelInfo
 import com.example.data.AiProviderProfile
 import com.example.data.AiProviderType
 import com.example.data.AiTaskType
 import com.example.data.AiTrainerMessage
 import com.example.data.AiTrainingProfile
+import com.example.data.ModelPricingTier
 import com.example.data.ApifyAccount
 import com.example.data.BUILT_IN_FIREBASE_AI_ID
 import com.example.data.CampaignFormState
@@ -57,6 +59,7 @@ import com.example.engine.RelayDeskAiService
 import com.example.engine.ZohoMailService
 import com.example.security.LocalSecretBundle
 import com.example.security.LocalSecretStore
+import com.example.security.LocalVisualPreferencesStore
 import com.example.security.NetworkSecurityValidator
 import com.example.security.VaultCrypto
 import com.example.security.VaultEnvelope
@@ -101,17 +104,27 @@ class RelayDeskViewModel(
     private val mcpClient: ApifyMcpClient = ApifyMcpClient(),
 ) : ViewModel() {
 
+    private val visualPrefsStore = LocalVisualPreferencesStore(appContext)
+    private val _optimisticPreferences = MutableStateFlow<WorkspacePreferences?>(null)
+
     // --- SYNCED FIRESTORE STREAMS (Two-tier error unwrapping) ---
 
-    val preferences: StateFlow<WorkspacePreferences> = repository.observePreferences(currentUserId)
-        .catch { error ->
-            unwrapOrRethrow(error, "preferences")
-            emit(WorkspacePreferences(userId = currentUserId))
-        }
+    val preferences: StateFlow<WorkspacePreferences> = combine(
+        repository.observePreferences(currentUserId)
+            .catch { error ->
+                unwrapOrRethrow(error, "preferences")
+                emit(WorkspacePreferences(userId = currentUserId))
+            },
+        visualPrefsStore.state,
+        _optimisticPreferences,
+    ) { remote, visual, optimistic ->
+        val base = optimistic ?: remote
+        visualPrefsStore.applyTo(base, visual)
+    }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
-            initialValue = WorkspacePreferences(userId = currentUserId),
+            initialValue = visualPrefsStore.applyTo(WorkspacePreferences(userId = currentUserId)),
         )
 
     val leads: StateFlow<List<JobLead>> = repository.observeLeads(currentUserId)
@@ -293,8 +306,8 @@ class RelayDeskViewModel(
     private val _testingAiProviderId = MutableStateFlow<String?>(null)
     val testingAiProviderId: StateFlow<String?> = _testingAiProviderId.asStateFlow()
 
-    private val _fetchedProviderModels = MutableStateFlow<List<String>>(emptyList())
-    val fetchedProviderModels: StateFlow<List<String>> = _fetchedProviderModels.asStateFlow()
+    private val _fetchedProviderModels = MutableStateFlow<List<AiModelInfo>>(emptyList())
+    val fetchedProviderModels: StateFlow<List<AiModelInfo>> = _fetchedProviderModels.asStateFlow()
 
     private val _isFetchingModels = MutableStateFlow(false)
     val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
@@ -478,17 +491,41 @@ class RelayDeskViewModel(
     // --- PREFERENCES & APPEARANCE ---
 
     fun updatePreferences(transform: (WorkspacePreferences) -> WorkspacePreferences) {
+        val previous = preferences.value
+        val updated = transform(previous)
+        // Persist gradient & glass fields immediately on-device (0ms, smooth sliders, never dropped by Firestore rules)
+        visualPrefsStore.saveFromWorkspacePreferences(updated)
+        _optimisticPreferences.value = updated
+
+        _campaignForm.update { form ->
+            form.copy(
+                sortBy = SortOption.fromRaw(updated.defaultSortOrder),
+                scrapeLimit = updated.defaultScrapeLimit.coerceIn(1, 200),
+                maxGoogleLookups = updated.defaultGoogleCap.coerceIn(0, 200),
+                maxEmailsCap = updated.defaultEmailsCap.coerceIn(0, 500),
+            )
+        }
+
+        val onlyVisualChanged = updated.copy(
+            gradientMode = previous.gradientMode,
+            gradientPresetKey = previous.gradientPresetKey,
+            gradientDirection = previous.gradientDirection,
+            gradientApplyBackdrop = previous.gradientApplyBackdrop,
+            gradientApplyButtons = previous.gradientApplyButtons,
+            customGradientStop1Hex = previous.customGradientStop1Hex,
+            customGradientStop2Hex = previous.customGradientStop2Hex,
+            customGradientStop3Hex = previous.customGradientStop3Hex,
+            customGradientUseTriple = previous.customGradientUseTriple,
+            frostedGlassWidgets = previous.frostedGlassWidgets,
+            glassBlurIntensity = previous.glassBlurIntensity,
+        ) == previous
+
+        if (onlyVisualChanged) return
+
         viewModelScope.launch {
-            val updated = transform(preferences.value)
-            _campaignForm.update { form ->
-                form.copy(
-                    sortBy = SortOption.fromRaw(updated.defaultSortOrder),
-                    scrapeLimit = updated.defaultScrapeLimit.coerceIn(1, 200),
-                    maxGoogleLookups = updated.defaultGoogleCap.coerceIn(0, 200),
-                    maxEmailsCap = updated.defaultEmailsCap.coerceIn(0, 500),
-                )
-            }
-            repository.savePreferences(updated).onFailure { err ->
+            repository.savePreferences(updated).onSuccess {
+                _optimisticPreferences.value = null
+            }.onFailure { err ->
                 postError(err.toFriendlyMessage("Could not save workspace settings."))
             }
         }
@@ -1145,6 +1182,14 @@ class RelayDeskViewModel(
         } else {
             CoverLetterSourceMode.CUSTOM_JD
         }
+        val bundle = secretBundle.value
+        val routedOutreachId = bundle.aiTaskRouting[AiTaskType.OUTREACH_WRITER.name]
+        val defaultEngineId = when {
+            !routedOutreachId.isNullOrBlank() &&
+                routedOutreachId != BUILT_IN_FIREBASE_AI_ID &&
+                bundle.aiProviders.any { it.id == routedOutreachId && it.enabled && it.apiKey.isNotBlank() } -> routedOutreachId
+            else -> bundle.aiProviders.firstOrNull { it.enabled && it.apiKey.isNotBlank() }?.id ?: BUILT_IN_FIREBASE_AI_ID
+        }
         _coverLetterStudioState.update { current ->
             current.copy(
                 isOpen = true,
@@ -1156,10 +1201,15 @@ class RelayDeskViewModel(
                 matchedHighlights = emptyList(),
                 openingHook = "",
                 modelUsed = "",
+                selectedEngineId = defaultEngineId,
                 attachResumePdf = hasDefaultResume,
                 generationState = CoverLetterGenerationState.Idle,
             )
         }
+    }
+
+    fun selectCoverLetterEngine(engineId: String) {
+        _coverLetterStudioState.update { it.copy(selectedEngineId = engineId) }
     }
 
     fun closeCoverLetterGenerator() {
@@ -1310,6 +1360,14 @@ class RelayDeskViewModel(
 
         coverLetterJob?.cancel()
         coverLetterJob = viewModelScope.launch {
+            val bundle = secretStore.getBundle()
+            val selectedProvider = if (snapshot.selectedEngineId == BUILT_IN_FIREBASE_AI_ID) {
+                null
+            } else {
+                bundle.aiProviders.firstOrNull {
+                    it.id == snapshot.selectedEngineId && it.enabled && it.apiKey.isNotBlank()
+                }
+            }
             aiService.streamCoverLetterWithFirebaseAi(
                 lead = targetLead,
                 tone = snapshot.tone,
@@ -1321,6 +1379,7 @@ class RelayDeskViewModel(
                 prefs = preferences.value,
                 training = aiTrainingProfile.value,
                 isCustomJobDescription = isCustomMode,
+                selectedProvider = selectedProvider,
             ).collect { state ->
                 when (state) {
                     is CoverLetterGenerationState.Success -> {
@@ -2432,6 +2491,7 @@ class RelayDeskViewModel(
         viewModelScope.launch {
             val newId = "ai_${UUID.randomUUID().toString().replace("-", "").take(10)}"
             var createdLabel = label.trim()
+            var autoRouted = false
             secretStore.updateBundle { bundle ->
                 val finalLabel = createdLabel.ifBlank { "${providerType.label} #${bundle.aiProviders.size + 1}" }
                 createdLabel = finalLabel
@@ -2445,9 +2505,20 @@ class RelayDeskViewModel(
                     systemPersona = systemPersona.trim(),
                     enabled = true,
                 )
-                bundle.copy(aiProviders = bundle.aiProviders + profile)
+                val hasExistingExternalRoute = bundle.aiTaskRouting.values.any { it != BUILT_IN_FIREBASE_AI_ID }
+                val nextRouting = if (!hasExistingExternalRoute) {
+                    autoRouted = true
+                    AiTaskType.entries.associate { it.name to newId }
+                } else {
+                    bundle.aiTaskRouting
+                }
+                bundle.copy(
+                    aiProviders = bundle.aiProviders + profile,
+                    aiTaskRouting = nextRouting,
+                )
             }
-            postSuccess("Encrypted & saved $createdLabel ($validatedModel). Testing live connection...")
+            val routeNote = if (autoRouted) " & set as default AI" else ""
+            postSuccess("Saved $createdLabel ($validatedModel)$routeNote. Testing live connection...")
             testAiProvider(newId)
         }
     }
@@ -2505,7 +2576,7 @@ class RelayDeskViewModel(
                 ?.apiKey
                 .orEmpty()
         }
-        if (cleanedKey.isBlank()) {
+        if (cleanedKey.isBlank() && !type.supportsPublicModelCatalog) {
             postError("Paste your ${type.label} API key first to fetch live models.")
             return
         }
@@ -2514,7 +2585,9 @@ class RelayDeskViewModel(
             aiService.fetchAvailableModels(type, cleanedKey, rawBaseUrl)
                 .onSuccess { models ->
                     _fetchedProviderModels.value = models
-                    postSuccess("Loaded ${models.size} live models for ${type.label}. Tap any chip to select.")
+                    val freeCount = models.count { it.pricingTier == ModelPricingTier.FREE || it.pricingTier == ModelPricingTier.FREEMIUM }
+                    val freeSummary = if (freeCount > 0) " ($freeCount free)" else ""
+                    postSuccess("Fetched ${models.size} live models$freeSummary for ${type.label}.")
                 }
                 .onFailure { err ->
                     postError(err.toFriendlyMessage("Could not fetch models for ${type.label}."))
@@ -2598,6 +2671,20 @@ class RelayDeskViewModel(
                 bundle.copy(aiTaskRouting = updatedRouting)
             }
             postSuccess("${task.label} -> $resolvedEngineName")
+        }
+    }
+
+    fun assignAllTasksToProvider(providerId: String) {
+        viewModelScope.launch {
+            var resolvedEngineName = "Built-in Firebase AI Logic"
+            secretStore.updateBundle { bundle ->
+                if (providerId != BUILT_IN_FIREBASE_AI_ID) {
+                    resolvedEngineName = bundle.aiProviders.firstOrNull { it.id == providerId }?.label ?: "Selected AI"
+                }
+                val allRouted = AiTaskType.entries.associate { it.name to providerId }
+                bundle.copy(aiTaskRouting = allRouted)
+            }
+            postSuccess("All RelayDesk AI tasks now use $resolvedEngineName!")
         }
     }
 

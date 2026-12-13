@@ -1,11 +1,13 @@
 package com.example.engine
 
 import android.util.Log
+import com.example.data.AiModelInfo
 import com.example.data.AiProviderProfile
 import com.example.data.AiProviderType
 import com.example.data.AiTrainerMessage
 import com.example.data.AiTrainingProfile
 import com.example.data.CampaignFormState
+import com.example.data.TailoredCoverLetterDraft
 import com.example.data.CoverLetterGenerationState
 import com.example.data.CoverLetterLength
 import com.example.data.CoverLetterTone
@@ -253,7 +255,7 @@ class RelayDeskAiService(
         type: AiProviderType,
         rawApiKey: String,
         rawBaseUrl: String = "",
-    ): Result<List<String>> = multiAiClient.fetchAvailableModels(type, rawApiKey, rawBaseUrl)
+    ): Result<List<AiModelInfo>> = multiAiClient.fetchAvailableModels(type, rawApiKey, rawBaseUrl)
 
     suspend fun parseQuickPrompt(
         naturalLanguagePrompt: String,
@@ -573,8 +575,15 @@ class RelayDeskAiService(
         prefs: WorkspacePreferences,
         training: AiTrainingProfile?,
         isCustomJobDescription: Boolean = false,
+        selectedProvider: AiProviderProfile? = null,
     ): Flow<CoverLetterGenerationState> = flow {
-        emit(CoverLetterGenerationState.Loading("Firebase AI · $PRIMARY_MODEL"))
+        val useExternal = selectedProvider != null && selectedProvider.enabled && selectedProvider.apiKey.isNotBlank()
+        val initialEngineLabel = if (useExternal) {
+            "${selectedProvider!!.label} · ${selectedProvider.effectiveModel}"
+        } else {
+            "Firebase AI · $PRIMARY_MODEL"
+        }
+        emit(CoverLetterGenerationState.Loading(initialEngineLabel))
 
         val trainingBlock = buildTrainingContextBlock(training, training?.outreachPrompt.orEmpty())
         val prompt = CoverLetterPromptBuilder.buildPrompt(
@@ -590,6 +599,57 @@ class RelayDeskAiService(
             trainingProfile = training,
             isCustomJobDescription = isCustomJobDescription,
         )
+
+        if (useExternal) {
+            val provider = selectedProvider!!
+            try {
+                val res = multiAiClient.generateText(
+                    profile = provider,
+                    systemPrompt = "You are an executive career writer inside RelayDesk. Return strict JSON with keys: subject, body, matchedHighlights (array of strings), openingHook.",
+                    userPrompt = prompt,
+                    expectJson = true,
+                    maxTokens = 2000,
+                )
+                val rawOutput = res.getOrElse { err ->
+                    emit(
+                        CoverLetterGenerationState.Error(
+                            message = "${provider.label} (${provider.effectiveModel}): ${err.localizedMessage ?: "Request failed."}",
+                            requiresFirebaseSetup = false,
+                        )
+                    )
+                    return@flow
+                }
+                val draft = if (runCatching { JSONObject(rawOutput) }.isSuccess) {
+                    CoverLetterPromptBuilder.parseCoverLetterStudioJson(
+                        jsonStr = rawOutput,
+                        lead = lead,
+                        prefs = prefs,
+                        modelUsed = initialEngineLabel,
+                    )
+                } else {
+                    val senderName = prefs.senderFullName.ifBlank { resume?.candidateName ?: "Applicant" }
+                    TailoredCoverLetterDraft(
+                        subject = "Application for ${lead.jobTitle.ifBlank { "Role" }} — $senderName",
+                        body = rawOutput.trim(),
+                        matchedHighlights = emptyList(),
+                        openingHook = "",
+                        modelUsed = initialEngineLabel,
+                    )
+                }
+                emit(CoverLetterGenerationState.Success(draft))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "External cover letter generation failed on ${provider.label}", e)
+                emit(
+                    CoverLetterGenerationState.Error(
+                        message = "${provider.label}: ${e.localizedMessage ?: "Could not draft cover letter."}",
+                        requiresFirebaseSetup = false,
+                    )
+                )
+            }
+            return@flow
+        }
 
         suspend fun streamFromModel(
             model: GenerativeModel,
@@ -843,6 +903,7 @@ class RelayDeskAiService(
                     prompt = prompt,
                     primary = primaryTrainingChatModel,
                     fallback = fallbackTrainingChatModel,
+                    allowPlainTextFallback = true,
                 )
             }
 
@@ -991,12 +1052,11 @@ class RelayDeskAiService(
                     expectJson = false,
                     maxTokens = 1600,
                 )
-                if (extRes.isSuccess) {
-                    return Result.success(
-                        extRes.getOrThrow() to "${selectedProvider.label} (${selectedProvider.effectiveModel})"
-                    )
+                return extRes.map { text ->
+                    text to "${selectedProvider.label} (${selectedProvider.effectiveModel})"
+                }.recoverCatching { err ->
+                    throw Exception("${selectedProvider.label} (${selectedProvider.effectiveModel}): ${err.localizedMessage ?: "AI request failed."}")
                 }
-                Log.w(TAG, "Custom AI task failed on ${selectedProvider.label}; falling back to Firebase AI Logic", extRes.exceptionOrNull())
             }
 
             val firebaseText = streamStructuredJson(primaryFreeformModel, fallbackFreeformModel, fullPrompt)
@@ -1047,8 +1107,10 @@ class RelayDeskAiService(
         prompt: String,
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        allowPlainTextFallback: Boolean = false,
     ): Pair<String, String> {
         if (selectedProvider != null && selectedProvider.enabled && selectedProvider.apiKey.isNotBlank()) {
+            val engineTag = "${selectedProvider.label} (${selectedProvider.effectiveModel})"
             val ext = multiAiClient.generateText(
                 profile = selectedProvider,
                 systemPrompt = systemPrompt,
@@ -1056,15 +1118,22 @@ class RelayDeskAiService(
                 expectJson = true,
                 maxTokens = 2000,
             )
-            if (ext.isSuccess) {
-                val candidate = ext.getOrThrow()
-                if (runCatching { JSONObject(candidate) }.isSuccess) {
-                    return candidate to "${selectedProvider.label} (${selectedProvider.effectiveModel})"
-                }
-                Log.w(TAG, "External provider ${selectedProvider.label} returned non-JSON; falling back to Firebase AI Logic")
-            } else {
-                Log.w(TAG, "External provider ${selectedProvider.label} failed; falling back to Firebase AI Logic", ext.exceptionOrNull())
+            val candidate = ext.getOrElse { err ->
+                throw Exception("$engineTag: ${err.localizedMessage ?: "Request failed."}")
             }
+            if (runCatching { JSONObject(candidate) }.isSuccess) {
+                return candidate to engineTag
+            }
+            if (allowPlainTextFallback && candidate.isNotBlank()) {
+                val wrapped = JSONObject()
+                    .put("reply", candidate.trim())
+                    .put("learnedRules", org.json.JSONArray())
+                    .put("apifyInstructionsUpdate", "")
+                    .put("knowledgeUpdate", "")
+                    .toString()
+                return wrapped to engineTag
+            }
+            throw IllegalStateException("$engineTag returned a non-JSON reply. Switch to another live model in Settings → AI Studio.")
         }
         val raw = streamStructuredJson(primary, fallback, prompt)
         return raw to "Firebase AI Logic ($PRIMARY_MODEL)"

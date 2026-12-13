@@ -823,4 +823,178 @@ class ExampleUnitTest {
     assertTrue(parsed.body.contains("Material 3 fintech workflows"))
     assertEquals(2, parsed.matchedHighlights.size)
   }
+
+  @Test
+  fun liveModelCatalogParserClassifiesFreeAndPaidAndFiltersNonChatModels() {
+    // 1. OpenRouter: classifies :free & "0" pricing as FREE, sorts FREE ahead of PAID, drops whisper/embedding/image-only
+    val openRouterPayload = """
+      {
+        "data": [
+          {
+            "id": "openai/gpt-4o",
+            "name": "OpenAI: GPT-4o",
+            "context_length": 128000,
+            "architecture": {"output_modalities": ["text"]},
+            "pricing": {"prompt": "0.0000025", "completion": "0.00001"}
+          },
+          {
+            "id": "meta-llama/llama-3.3-70b-instruct:free",
+            "name": "Llama 3.3 70B (Free)",
+            "context_length": 131072,
+            "architecture": {"output_modalities": ["text"]},
+            "pricing": {"prompt": "0", "completion": "0"}
+          },
+          {
+            "id": "google/gemini-2.0-flash-exp:free",
+            "name": "Gemini 2.0 Flash Free",
+            "context_length": 1000000,
+            "pricing": {"prompt": "0", "completion": "0"}
+          },
+          {
+            "id": "openai/text-embedding-3-large",
+            "name": "Embedding Model",
+            "pricing": {"prompt": "0.0000001", "completion": "0"}
+          },
+          {
+            "id": "black-forest-labs/flux-1.1-pro",
+            "name": "Flux Image Only",
+            "architecture": {"output_modalities": ["image"]},
+            "pricing": {"prompt": "0.00001", "completion": "0.00001"}
+          }
+        ]
+      }
+    """.trimIndent()
+
+    val openRouterModels = com.example.engine.MultiAiClient.parseLiveModelsPayload(
+      com.example.data.AiProviderType.OPENROUTER,
+      openRouterPayload,
+    )
+    assertEquals(3, openRouterModels.size)
+    assertEquals(com.example.data.ModelPricingTier.FREE, openRouterModels[0].pricingTier)
+    assertEquals(com.example.data.ModelPricingTier.FREE, openRouterModels[1].pricingTier)
+    assertEquals(com.example.data.ModelPricingTier.PAID, openRouterModels[2].pricingTier)
+    assertEquals("openai/gpt-4o", openRouterModels[2].id)
+    assertTrue(openRouterModels.all { it.isLiveVerified })
+    assertFalse(openRouterModels.any { it.id.contains("embedding") || it.id.contains("flux") })
+
+    // 2. Gemini API: strips models/ prefix, requires generateContent, skips embedding/imagen/veo/gemini-1.0
+    val geminiPayload = """
+      {
+        "models": [
+          {
+            "name": "models/gemini-2.5-flash",
+            "displayName": "Gemini 2.5 Flash",
+            "inputTokenLimit": 1048576,
+            "supportedGenerationMethods": ["generateContent", "countTokens"]
+          },
+          {
+            "name": "models/text-embedding-004",
+            "displayName": "Text Embedding",
+            "supportedGenerationMethods": ["embedContent"]
+          },
+          {
+            "name": "models/imagen-3.0-generate-002",
+            "displayName": "Imagen 3",
+            "supportedGenerationMethods": ["generateContent"]
+          },
+          {
+            "name": "models/gemini-1.0-pro",
+            "displayName": "Gemini 1.0 Pro",
+            "supportedGenerationMethods": ["generateContent"]
+          }
+        ]
+      }
+    """.trimIndent()
+
+    val geminiModels = com.example.engine.MultiAiClient.parseLiveModelsPayload(
+      com.example.data.AiProviderType.GEMINI_API,
+      geminiPayload,
+    )
+    assertEquals(1, geminiModels.size)
+    assertEquals("gemini-2.5-flash", geminiModels[0].id)
+    assertEquals(com.example.data.ModelPricingTier.FREE, geminiModels[0].pricingTier)
+
+    // 3. Groq: filters out active=false, whisper, and llama-guard
+    val groqPayload = """
+      {
+        "data": [
+          {"id": "llama-3.3-70b-versatile", "active": true, "context_window": 131072},
+          {"id": "mixtral-8x7b-32768", "active": false, "context_window": 32768},
+          {"id": "whisper-large-v3", "active": true},
+          {"id": "llama-guard-3-8b", "active": true}
+        ]
+      }
+    """.trimIndent()
+    val groqModels = com.example.engine.MultiAiClient.parseLiveModelsPayload(
+      com.example.data.AiProviderType.GROQ,
+      groqPayload,
+    )
+    assertEquals(1, groqModels.size)
+    assertEquals("llama-3.3-70b-versatile", groqModels[0].id)
+    assertEquals(com.example.data.ModelPricingTier.FREE, groqModels[0].pricingTier)
+
+    // 4. GitHub Models: top-level JSONArray filtering chat-completion
+    val githubPayload = """
+      [
+        {"name": "gpt-4o-mini", "friendly_name": "OpenAI GPT-4o mini", "task": "chat-completion"},
+        {"name": "text-embedding-3-small", "friendly_name": "Embeddings", "task": "embeddings"}
+      ]
+    """.trimIndent()
+    val githubModels = com.example.engine.MultiAiClient.parseLiveModelsPayload(
+      com.example.data.AiProviderType.GITHUB_MODELS,
+      githubPayload,
+    )
+    assertEquals(1, githubModels.size)
+    assertEquals("gpt-4o-mini", githubModels[0].id)
+    assertEquals("OpenAI GPT-4o mini", githubModels[0].displayName)
+  }
+
+  @Test
+  fun aiProviderCatalogIncludesFreeProvidersWithValidSetupUrlsAndSteps() {
+    val allProviders = com.example.data.AiProviderType.entries
+    val freeProviders = allProviders.filter { it.hasFreeTier }
+    assertTrue("Expected at least 9 free-tier providers", freeProviders.size >= 9)
+    assertTrue(com.example.data.AiProviderType.OPENROUTER.supportsPublicModelCatalog)
+
+    allProviders.forEach { provider ->
+      assertTrue("Missing setup steps for ${provider.name}", provider.setupSteps.isNotEmpty())
+      assertTrue("Missing suggested models for ${provider.name}", provider.suggestedModels.isNotEmpty())
+      if (provider != com.example.data.AiProviderType.CUSTOM_OPENAI) {
+        assertTrue(
+          "Expected safe HTTPS apiKeyUrl for ${provider.name}: ${provider.apiKeyUrl}",
+          com.example.security.NetworkSecurityValidator.isSafeBrowserUrl(provider.apiKeyUrl)
+        )
+      }
+    }
+  }
+
+  @Test
+  fun localVisualPreferencesOverlayPreservesGradientAndGlassOverrides() {
+    val remoteDefaults = com.example.data.WorkspacePreferences(
+      gradientMode = "NONE",
+      gradientPresetKey = "OCEAN_INDIGO",
+      gradientDirection = "DIAGONAL",
+      frostedGlassWidgets = true,
+      glassBlurIntensity = 1.0,
+    )
+    val localEdits = com.example.security.LocalVisualPreferences(
+      gradientMode = "TRIPLE",
+      gradientPresetKey = "NORDIC_AURORA",
+      gradientDirection = "RADIAL",
+      customGradientStop1Hex = "#10B981",
+      customGradientStop2Hex = "#3B82F6",
+      customGradientStop3Hex = "#EC4899",
+      customGradientUseTriple = true,
+      gradientApplyBackdrop = true,
+      gradientApplyButtons = true,
+      frostedGlassWidgets = false,
+      glassBlurIntensity = 1.35,
+    )
+    val merged = localEdits.applyTo(remoteDefaults)
+    assertEquals("TRIPLE", merged.gradientMode)
+    assertEquals("NORDIC_AURORA", merged.gradientPresetKey)
+    assertEquals("RADIAL", merged.gradientDirection)
+    assertFalse(merged.frostedGlassWidgets)
+    assertEquals(1.35, merged.glassBlurIntensity, 0.001)
+  }
 }

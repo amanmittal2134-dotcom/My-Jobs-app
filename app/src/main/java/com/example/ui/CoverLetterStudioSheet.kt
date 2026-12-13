@@ -68,6 +68,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.AiProviderProfile
+import com.example.data.BUILT_IN_FIREBASE_AI_ID
 import com.example.data.CoverLetterGenerationState
 import com.example.data.CoverLetterLength
 import com.example.data.CoverLetterSourceMode
@@ -123,6 +125,8 @@ fun CoverLetterStudioSheet(
     onSendViaZoho: () -> Unit,
     onJumpToScraper: () -> Unit,
     onNotifyCopied: (String) -> Unit,
+    aiProviders: List<AiProviderProfile> = emptyList(),
+    onSelectEngine: (String) -> Unit = {},
 ) {
     if (!state.isOpen) return
 
@@ -166,19 +170,35 @@ fun CoverLetterStudioSheet(
         MaterialTheme.colorScheme.surface
     }
 
+    val enabledAiProviders = remember(aiProviders) {
+        aiProviders.filter { it.enabled && it.apiKey.isNotBlank() }
+    }
+    val activeEngineChipLabel = remember(state.selectedEngineId, enabledAiProviders, state.modelUsed) {
+        if (state.modelUsed.isNotBlank()) {
+            state.modelUsed
+        } else if (state.selectedEngineId != BUILT_IN_FIREBASE_AI_ID) {
+            enabledAiProviders.firstOrNull { it.id == state.selectedEngineId }
+                ?.let { "${it.label} · ${it.effectiveModel}" }
+                ?: "Firebase GenAI · gemini-4-hydrogen"
+        } else {
+            "Firebase GenAI · gemini-4-hydrogen"
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = sheetContainerColor,
+        contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .padding(horizontal = 20.dp, vertical = 8.dp)
                 .testTag("cover_letter_studio_sheet"),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
             // 1. Header Bar
             Row(
@@ -201,6 +221,7 @@ fun CoverLetterStudioSheet(
                             text = "AI Cover Letter Studio",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
                         )
                     }
                     FrostedGlassTile(
@@ -208,9 +229,11 @@ fun CoverLetterStudioSheet(
                         tintColor = MaterialTheme.colorScheme.primary,
                     ) {
                         Text(
-                            text = state.modelUsed.ifBlank { "Firebase GenAI · gemini-4-hydrogen" },
+                            text = activeEngineChipLabel,
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
                             color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         )
                     }
@@ -221,7 +244,43 @@ fun CoverLetterStudioSheet(
                         .minimumInteractiveComponentSize()
                         .testTag("cover_letter_close_button"),
                 ) {
-                    Icon(Icons.Default.Close, contentDescription = "Close Cover Letter Studio")
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = "Close Cover Letter Studio",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+
+            // AI Engine Switcher when external AI providers are connected
+            if (enabledAiProviders.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    enabledAiProviders.forEach { provider ->
+                        val selected = state.selectedEngineId == provider.id
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectEngine(provider.id) },
+                            leadingIcon = if (selected) {
+                                { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                            } else null,
+                            label = { Text("${provider.label} · ${provider.effectiveModel}", maxLines = 1) },
+                            modifier = Modifier.testTag("cover_letter_engine_${provider.id}"),
+                        )
+                    }
+                    FilterChip(
+                        selected = state.selectedEngineId == BUILT_IN_FIREBASE_AI_ID,
+                        onClick = { onSelectEngine(BUILT_IN_FIREBASE_AI_ID) },
+                        leadingIcon = if (state.selectedEngineId == BUILT_IN_FIREBASE_AI_ID) {
+                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                        } else null,
+                        label = { Text("Firebase AI") },
+                        modifier = Modifier.testTag("cover_letter_engine_firebase"),
+                    )
                 }
             }
 

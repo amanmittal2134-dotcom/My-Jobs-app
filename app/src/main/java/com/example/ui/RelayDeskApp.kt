@@ -367,6 +367,7 @@ private fun AuthenticatedWorkspace(
 
                 Scaffold(
                     containerColor = if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.background,
+                    contentColor = MaterialTheme.colorScheme.onBackground,
                     contentWindowInsets = WindowInsets.safeDrawing,
                     topBar = {
                         // Mail (Tab 2), AI Train (Tab 3), and Settings (Tab 4) render their own integrated headers
@@ -374,6 +375,9 @@ private fun AuthenticatedWorkspace(
                             TopAppBar(
                                 colors = TopAppBarDefaults.topAppBarColors(
                                     containerColor = if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.background,
+                                    titleContentColor = MaterialTheme.colorScheme.onBackground,
+                                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                                    actionIconContentColor = MaterialTheme.colorScheme.onBackground,
                                 ),
                                 title = {
                                     Row(
@@ -460,6 +464,7 @@ private fun AuthenticatedWorkspace(
                         if (useRail) {
                             NavigationRail(
                                 containerColor = if (hasAtmosphericBackdrop) Color.Transparent else MaterialTheme.colorScheme.surface,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
                             ) {
                             Spacer(Modifier.size(8.dp))
                             NAV_DESTINATIONS.forEachIndexed { index, dest ->
@@ -630,6 +635,13 @@ private fun AuthenticatedWorkspace(
                                 onImportMcpLeads = viewModel::importMcpOutputAsLeads,
                                 onClearMcpOutput = viewModel::clearMcpOutput,
                                 onOpenApiKeysSettings = { openSettingsCategory(SettingsCategory.API_KEYS) },
+                                defaultEngineId = secretBundle.aiTaskRouting[com.example.data.AiTaskType.PLAYGROUND_RESEARCH.name]
+                                    ?.takeIf { id ->
+                                        id == com.example.data.BUILT_IN_FIREBASE_AI_ID ||
+                                            secretBundle.aiProviders.any { it.id == id && it.enabled && it.apiKey.isNotBlank() }
+                                    }
+                                    ?: secretBundle.aiProviders.firstOrNull { it.enabled && it.apiKey.isNotBlank() }?.id
+                                    ?: com.example.data.BUILT_IN_FIREBASE_AI_ID,
                             )
                             else -> SettingsScreen(
                                 ownerEmail = ownerEmail,
@@ -665,6 +677,7 @@ private fun AuthenticatedWorkspace(
                                 onTestAiProvider = viewModel::testAiProvider,
                                 onRemoveAiProvider = viewModel::removeAiProvider,
                                 onAssignTaskRoute = viewModel::assignAiTaskRoute,
+                                onUseProviderEverywhere = viewModel::assignAllTasksToProvider,
                                 onRunPlayground = viewModel::runAiPlaygroundTask,
                                 onUpdatePreferences = viewModel::updatePreferences,
                                 onSaveActorIds = viewModel::updateActorIds,
@@ -734,6 +747,8 @@ private fun AuthenticatedWorkspace(
                 onSendViaZoho = { viewModel.sendCoverLetterViaZoho() },
                 onJumpToScraper = { selectedTab = 0 },
                 onNotifyCopied = { msg -> viewModel.notifyCsvExportResult(true, msg) },
+                aiProviders = secretBundle.aiProviders,
+                onSelectEngine = viewModel::selectCoverLetterEngine,
             )
         }
     }

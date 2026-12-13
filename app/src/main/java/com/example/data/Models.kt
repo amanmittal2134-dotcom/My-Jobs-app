@@ -398,77 +398,286 @@ data class ExtraApiKeys(
 
 const val BUILT_IN_FIREBASE_AI_ID = "firebase_ai_logic"
 
+enum class ModelPricingTier(val label: String) {
+    FREE("Free"),
+    FREEMIUM("Free Tier"),
+    PAID("Paid"),
+    UNKNOWN("Check Plan");
+
+    val isFreeFriendly: Boolean get() = this == FREE || this == FREEMIUM
+}
+
+enum class ModelFilterMode(val label: String) {
+    ALL("All"),
+    FREE_ONLY("Free Only"),
+    PAID_ONLY("Paid"),
+}
+
+data class AiModelInfo(
+    val id: String,
+    val displayName: String = "",
+    val pricingTier: ModelPricingTier = ModelPricingTier.UNKNOWN,
+    val priceLabel: String = "",
+    val contextWindow: Int = 0,
+    val isLiveVerified: Boolean = true,
+) {
+    val isFreeEligible: Boolean get() = pricingTier.isFreeFriendly
+
+    val contextLabel: String
+        get() = when {
+            contextWindow >= 1_000_000 -> "${contextWindow / 1_000_000}M ctx"
+            contextWindow >= 1_000 -> "${contextWindow / 1_000}K ctx"
+            else -> ""
+        }
+}
+
 enum class AiProviderType(
     val label: String,
     val defaultModel: String,
     val defaultBaseUrl: String,
     val freeTierNote: String,
     val suggestedModels: List<String>,
+    val hasFreeTier: Boolean = false,
+    val freeTierBadge: String = "",
+    val apiKeyUrl: String = "",
+    val setupSteps: List<String> = emptyList(),
+    val supportsPublicModelCatalog: Boolean = false,
 ) {
     GEMINI_API(
         label = "Google Gemini API",
         defaultModel = "gemini-2.5-flash",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
-        freeTierNote = "Free tier available via Google AI Studio",
+        freeTierNote = "Generous free tier via Google AI Studio — no credit card required",
         suggestedModels = listOf(
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
-            "gemini-2.5-pro",
-            "gemini-3.5-flash-lite",
             "gemini-2.0-flash",
+            "gemini-2.5-pro",
+            "gemma-3-27b-it",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free Tier",
+        apiKeyUrl = "https://aistudio.google.com/apikey",
+        setupSteps = listOf(
+            "Tap 'Get API Key' below to open Google AI Studio and sign in with Google.",
+            "Click 'Create API key' -> select or create a project -> copy the AIza... key.",
+            "Paste the key here, tap 'Fetch Live Models', pick a Free Flash model, and Save.",
         ),
     ),
     GROQ(
         label = "Groq (Ultra-Fast)",
         defaultModel = "llama-3.3-70b-versatile",
         defaultBaseUrl = "https://api.groq.com/openai/v1/chat/completions",
-        freeTierNote = "Free developer tier with fast Llama/Mixtral models",
+        freeTierNote = "Free developer tier with ultra-fast Llama 3.3, Llama 4 & Qwen models",
         suggestedModels = listOf(
             "llama-3.3-70b-versatile",
             "llama-3.1-8b-instant",
-            "mixtral-8x7b-32768",
+            "meta-llama/llama-4-scout-17b-16e-instruct",
             "qwen/qwen3-32b",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free Tier",
+        apiKeyUrl = "https://console.groq.com/keys",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to open Groq Console and sign in with Google or GitHub.",
+            "Click 'Create API Key', enter any name (e.g. RelayDesk), and copy the gsk_... key.",
+            "Paste the key here, tap 'Fetch Live Models' to see active models, and Save.",
         ),
     ),
     OPENROUTER(
         label = "OpenRouter",
-        defaultModel = "google/gemini-2.0-flash-exp:free",
+        defaultModel = "openrouter/free",
         defaultBaseUrl = "https://openrouter.ai/api/v1/chat/completions",
-        freeTierNote = "Access 100+ models including :free community endpoints",
+        freeTierNote = "Live catalog with dozens of 100% Free (:free) community models + paid options",
         suggestedModels = listOf(
-            "google/gemini-2.0-flash-exp:free",
+            "openrouter/free",
             "meta-llama/llama-3.3-70b-instruct:free",
-            "deepseek/deepseek-r1:free",
-            "anthropic/claude-3.5-sonnet",
+            "google/gemma-3-27b-it:free",
+            "deepseek/deepseek-r1-0528:free",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "100% Free Models",
+        apiKeyUrl = "https://openrouter.ai/settings/keys",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to sign up at OpenRouter (no credit card needed for :free models).",
+            "Open Settings -> Keys -> 'Create Key' and copy your sk-or-v1-... key.",
+            "Tap 'Fetch Live Models' and filter 'Free Only' to pick a live 100% Free model (or openrouter/free).",
+        ),
+        supportsPublicModelCatalog = true,
+    ),
+    CEREBRAS(
+        label = "Cerebras (Fastest Free)",
+        defaultModel = "llama-3.3-70b",
+        defaultBaseUrl = "https://api.cerebras.ai/v1/chat/completions",
+        freeTierNote = "Free 1M tokens/day developer tier at 2,000+ tokens/sec",
+        suggestedModels = listOf(
+            "llama-3.3-70b",
+            "llama3.1-8b",
+            "qwen-3-32b",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free 1M/day",
+        apiKeyUrl = "https://cloud.cerebras.ai/",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to sign in to Cerebras Cloud (free developer account).",
+            "Navigate to 'API Keys' in the left sidebar and click 'Generate API Key'.",
+            "Paste the csk-... key here, tap 'Fetch Live Models', and Save.",
+        ),
+    ),
+    SAMBANOVA(
+        label = "SambaNova Cloud",
+        defaultModel = "Meta-Llama-3.3-70B-Instruct",
+        defaultBaseUrl = "https://api.sambanova.ai/v1/chat/completions",
+        freeTierNote = "Free developer API tier for Llama 3.3 70B & DeepSeek models",
+        suggestedModels = listOf(
+            "Meta-Llama-3.3-70B-Instruct",
+            "Meta-Llama-3.1-8B-Instruct",
+            "DeepSeek-R1-Distill-Llama-70B",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free Tier",
+        apiKeyUrl = "https://cloud.sambanova.ai/apis",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to create a free SambaNova Cloud account.",
+            "Open the 'APIs' section and generate a new API key.",
+            "Paste the key here, tap 'Fetch Live Models' to verify live models, and Save.",
+        ),
+    ),
+    MISTRAL(
+        label = "Mistral AI",
+        defaultModel = "mistral-small-latest",
+        defaultBaseUrl = "https://api.mistral.ai/v1/chat/completions",
+        freeTierNote = "Free Experiment plan on La Plateforme for Mistral Small & Large",
+        suggestedModels = listOf(
+            "mistral-small-latest",
+            "open-mistral-nemo",
+            "mistral-large-latest",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free Plan",
+        apiKeyUrl = "https://console.mistral.ai/api-keys",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to open Mistral La Plateforme and activate the Free Experiment plan.",
+            "Go to API Keys -> 'Create new key' and copy your key.",
+            "Paste it here, tap 'Fetch Live Models', pick mistral-small-latest, and Save.",
+        ),
+    ),
+    GITHUB_MODELS(
+        label = "GitHub Models",
+        defaultModel = "gpt-4o-mini",
+        defaultBaseUrl = "https://models.inference.ai.azure.com/chat/completions",
+        freeTierNote = "Free rate-limited access to GPT-4o-mini, Llama & DeepSeek via GitHub PAT",
+        suggestedModels = listOf(
+            "gpt-4o-mini",
+            "Meta-Llama-3.1-70B-Instruct",
+            "Mistral-small",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free w/ GitHub",
+        apiKeyUrl = "https://github.com/settings/tokens",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to open GitHub Personal Access Tokens.",
+            "Create a Fine-Grained Token (or Classic token) with 'models: read' permission enabled.",
+            "Paste your github_pat_... or ghp_... token here, tap 'Fetch Live Models', and Save.",
+        ),
+    ),
+    HUGGINGFACE(
+        label = "Hugging Face",
+        defaultModel = "meta-llama/Llama-3.3-70B-Instruct",
+        defaultBaseUrl = "https://router.huggingface.co/v1/chat/completions",
+        freeTierNote = "Free monthly Inference Providers credits via Hugging Face Router",
+        suggestedModels = listOf(
+            "meta-llama/Llama-3.3-70B-Instruct",
+            "Qwen/Qwen2.5-72B-Instruct",
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free Credits",
+        apiKeyUrl = "https://huggingface.co/settings/tokens",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to open Hugging Face Access Tokens.",
+            "Click 'Create new token' -> select 'Inference Providers' permission -> copy the hf_... token.",
+            "Paste the token here, tap 'Fetch Live Models', and Save.",
+        ),
+    ),
+    NVIDIA_NIM(
+        label = "NVIDIA NIM",
+        defaultModel = "meta/llama-3.3-70b-instruct",
+        defaultBaseUrl = "https://integrate.api.nvidia.com/v1/chat/completions",
+        freeTierNote = "Free developer prototyping credits for Llama, DeepSeek & Qwen",
+        suggestedModels = listOf(
+            "meta/llama-3.3-70b-instruct",
+            "deepseek-ai/deepseek-r1",
+            "qwen/qwen2.5-72b-instruct",
+        ),
+        hasFreeTier = true,
+        freeTierBadge = "Free Credits",
+        apiKeyUrl = "https://build.nvidia.com/explore/discover",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to sign in at build.nvidia.com with a free NVIDIA Developer account.",
+            "Open any model -> click 'Get API Key' -> 'Generate Key' and copy your nvapi-... key.",
+            "Paste it here, tap 'Fetch Live Models', and Save.",
         ),
     ),
     OPENAI(
         label = "OpenAI",
         defaultModel = "gpt-4o-mini",
         defaultBaseUrl = "https://api.openai.com/v1/chat/completions",
-        freeTierNote = "Pay-as-you-go GPT-4o / o3-mini models",
-        suggestedModels = listOf("gpt-4o-mini", "gpt-4o", "o3-mini", "gpt-4.1-mini"),
+        freeTierNote = "Pay-as-you-go GPT-4o / GPT-4.1 / o3-mini models (requires billing)",
+        suggestedModels = listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o", "o3-mini"),
+        hasFreeTier = false,
+        freeTierBadge = "Paid",
+        apiKeyUrl = "https://platform.openai.com/api-keys",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to open OpenAI Platform and ensure API billing credits are added.",
+            "Click 'Create new secret key' and copy the sk-... key.",
+            "Paste the key here, tap 'Fetch Live Models' to see models enabled on your account, and Save.",
+        ),
     ),
     ANTHROPIC(
         label = "Anthropic Claude",
         defaultModel = "claude-3-5-haiku-latest",
         defaultBaseUrl = "https://api.anthropic.com/v1/messages",
-        freeTierNote = "Strong natural writing for cover letters & replies",
+        freeTierNote = "Strong natural writing for cover letters & replies (paid API credits)",
         suggestedModels = listOf("claude-3-5-haiku-latest", "claude-3-7-sonnet-latest", "claude-sonnet-4-20250514"),
+        hasFreeTier = false,
+        freeTierBadge = "Paid",
+        apiKeyUrl = "https://console.anthropic.com/settings/keys",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to open Anthropic Console and add API credits in Billing.",
+            "Go to API Keys -> 'Create Key' and copy your sk-ant-... key.",
+            "Paste the key here, tap 'Fetch Live Models', and Save.",
+        ),
     ),
     DEEPSEEK(
         label = "DeepSeek",
         defaultModel = "deepseek-chat",
         defaultBaseUrl = "https://api.deepseek.com/chat/completions",
-        freeTierNote = "Low-cost reasoning and writing models",
+        freeTierNote = "Very low-cost reasoning and writing models (paid top-up)",
         suggestedModels = listOf("deepseek-chat", "deepseek-reasoner"),
+        hasFreeTier = false,
+        freeTierBadge = "Low-Cost Paid",
+        apiKeyUrl = "https://platform.deepseek.com/api_keys",
+        setupSteps = listOf(
+            "Tap 'Get API Key' to open DeepSeek Platform and add a small API balance.",
+            "Click 'Create new API key' and copy your sk-... key.",
+            "Paste it here, tap 'Fetch Live Models', and Save.",
+        ),
     ),
     CUSTOM_OPENAI(
         label = "Custom Endpoint",
-        defaultModel = "llama3.2",
+        defaultModel = "llama-3.3-70b-instruct",
         defaultBaseUrl = "https://api.together.xyz/v1/chat/completions",
-        freeTierNote = "Any OpenAI-compatible API (Mistral, Grok, Together, Ollama)",
-        suggestedModels = listOf("llama3.2", "mistral-large-latest", "grok-3-mini"),
+        freeTierNote = "Any HTTPS OpenAI-compatible API (Together, Fireworks, xAI Grok, Perplexity)",
+        suggestedModels = listOf("meta-llama/Llama-3.3-70B-Instruct-Turbo", "grok-3-mini"),
+        hasFreeTier = false,
+        freeTierBadge = "Custom",
+        apiKeyUrl = "https://api.together.xyz/settings/api-keys",
+        setupSteps = listOf(
+            "Copy the HTTPS /chat/completions endpoint URL from your AI provider's API docs.",
+            "Paste your API key and endpoint URL below, then tap 'Fetch Live Models'.",
+            "Select an available model from the live list (or type its exact ID) and Save.",
+        ),
     );
 
     companion object {
@@ -672,6 +881,7 @@ enum class CoverLetterSourceMode(val label: String) {
 
 data class CoverLetterStudioState(
     val isOpen: Boolean = false,
+    val selectedEngineId: String = BUILT_IN_FIREBASE_AI_ID,
     val sourceMode: CoverLetterSourceMode = CoverLetterSourceMode.SCRAPED_LEAD,
     val selectedLeadId: String = "",
     val customJobTitle: String = "",
