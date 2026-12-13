@@ -188,7 +188,7 @@ fun LeadsScreen(
             matchesQuery && matchesPlatform && matchesExp
         }
         when (sortOption) {
-            SortOption.TOP_MATCH -> filtered.sortedWith(
+            SortOption.TOP_MATCH, SortOption.BOTH -> filtered.sortedWith(
                 compareByDescending<JobLead> { it.aiMatchScore }
                     .thenByDescending { it.createdAt?.toDate()?.time ?: 0L }
             )
@@ -274,7 +274,7 @@ fun LeadsScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SortOption.entries.forEach { opt ->
+            listOf(SortOption.TOP_MATCH, SortOption.DATE).forEach { opt ->
                 FilterChip(
                     selected = sortOption == opt,
                     onClick = { sortOption = opt },

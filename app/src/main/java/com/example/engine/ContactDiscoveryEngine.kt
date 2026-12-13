@@ -48,17 +48,31 @@ class ContactDiscoveryEngine(
             item.optString("role"),
             item.optString("headline"),
         ).ifBlank {
-            val postText = firstNonBlank(item.optString("text"), item.optString("postText"), item.optString("description"))
+            val postText = firstNonBlank(
+                item.optString("text"),
+                item.optString("content"),
+                item.optString("postText"),
+                item.optString("postContent"),
+                item.optString("description"),
+            )
             postText.lineSequence().firstOrNull { it.isNotBlank() }?.take(90) ?: "Hiring Opportunity"
         }
 
+        val authorObj = item.optJSONObject("author")
         val rawCompany = firstNonBlank(
             item.optString("companyName"),
             item.optString("company"),
             item.optString("organizationName"),
             item.optJSONObject("company")?.optString("name"),
-            item.optJSONObject("author")?.optString("company"),
-        )
+            authorObj?.optString("company"),
+        ).ifBlank {
+            val headline = authorObj?.optString("headline").orEmpty()
+            Regex("""(?:at|@)\s+([A-Z][A-Za-z0-9&.\- ]{1,40})""")
+                .find(headline)
+                ?.groupValues?.getOrNull(1)
+                ?.trim()
+                .orEmpty()
+        }
 
         val location = firstNonBlank(
             item.optString("location"),
@@ -75,8 +89,11 @@ class ContactDiscoveryEngine(
 
         val jobUrl = firstNonBlank(
             item.optString("jobUrl"),
-            item.optString("url"),
+            item.optString("post_url"),
             item.optString("postUrl"),
+            item.optString("url"),
+            item.optString("linkedinUrl"),
+            item.optString("shareUrl"),
             item.optString("link"),
             item.optString("applyUrl"),
         )
@@ -85,14 +102,16 @@ class ContactDiscoveryEngine(
             item.optString("description"),
             item.optString("descriptionText"),
             item.optString("text"),
+            item.optString("content"),
             item.optString("postText"),
+            item.optString("postContent"),
             item.optString("jobDescription"),
         )
 
         val contactName = firstNonBlank(
             item.optString("recruiterName"),
             item.optString("authorName"),
-            item.optJSONObject("author")?.optString("name"),
+            authorObj?.optString("name"),
             item.optString("posterName"),
         )
 

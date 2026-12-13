@@ -505,7 +505,7 @@ class RelayDeskViewModel(
                             lead
                         }
                     }
-                    if (form.sortBy == SortOption.TOP_MATCH) {
+                    if (form.sortBy == SortOption.TOP_MATCH || form.sortBy == SortOption.BOTH) {
                         mapped.sortedByDescending { it.aiMatchScore }
                     } else {
                         mapped

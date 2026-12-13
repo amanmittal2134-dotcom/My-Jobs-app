@@ -82,7 +82,7 @@ service cloud.firestore {
              optBool(data, 'compactDensity') &&
              data.dailyGoal is int && data.dailyGoal >= 1 && data.dailyGoal <= 500 &&
              data.cooldownMinutes is int && data.cooldownMinutes >= 1 && data.cooldownMinutes <= 60 &&
-             optEnum(data, 'defaultSortOrder', ['TOP_MATCH', 'DATE']) &&
+             optEnum(data, 'defaultSortOrder', ['TOP_MATCH', 'DATE', 'BOTH']) &&
              optIntRange(data, 'defaultScrapeLimit', 1, 200) &&
              optIntRange(data, 'defaultGoogleCap', 0, 200) &&
              optIntRange(data, 'defaultEmailsCap', 0, 500) &&
@@ -181,7 +181,7 @@ service cloud.firestore {
       return data.userId == userId &&
              data.sourcePlatform in ['LINKEDIN_POSTS', 'LINKEDIN_JOBS', 'NAUKRI_JOBS', 'INDEED_JOBS', 'DIRECT_LOOKUP'] &&
              data.jobTitles is string && data.jobTitles.size() >= 1 && data.jobTitles.size() <= 300 &&
-             data.sortBy in ['TOP_MATCH', 'DATE'] &&
+             data.sortBy in ['TOP_MATCH', 'DATE', 'BOTH'] &&
              data.scrapeLimit is int && data.scrapeLimit >= 1 && data.scrapeLimit <= 200 &&
              data.maxGoogleLookups is int && data.maxGoogleLookups >= 0 && data.maxGoogleLookups <= 200 &&
              data.maxEmailsCap is int && data.maxEmailsCap >= 0 && data.maxEmailsCap <= 500 &&

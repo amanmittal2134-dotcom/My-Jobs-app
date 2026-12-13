@@ -69,6 +69,7 @@ import com.example.data.FirebaseHealthStatus
 import com.example.data.JobLead
 import com.example.data.JobSourcePlatform
 import com.example.data.LeadStatus
+import com.example.data.LinkedInPostDateFilter
 import com.example.data.OutreachQueueState
 import com.example.data.SortOption
 import com.example.data.WorkspacePreferences
@@ -594,9 +595,12 @@ private fun CampaignLauncherCard(
             OutlinedTextField(
                 value = form.location,
                 onValueChange = { v -> onUpdateForm { it.copy(location = v) } },
-                label = { Text("Location") },
+                label = { Text("Location(s)") },
+                placeholder = { Text("Meerut, Uttar Pradesh, India") },
                 singleLine = true,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("campaign_location_input"),
             )
             OutlinedTextField(
                 value = form.experienceLevel,
@@ -606,6 +610,43 @@ private fun CampaignLauncherCard(
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
+        }
+
+        // Quick Location Presets (supports multi-city/state/country hierarchy)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "Place",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            listOf(
+                "India",
+                "Meerut, Uttar Pradesh, India",
+                "Uttar Pradesh, India",
+                "Delhi NCR, Noida",
+                "Bengaluru",
+                "Mumbai",
+                "Remote",
+            ).forEach { locPreset ->
+                val shortLabel = when (locPreset) {
+                    "Meerut, Uttar Pradesh, India" -> "Meerut, UP"
+                    "Uttar Pradesh, India" -> "Uttar Pradesh"
+                    else -> locPreset
+                }
+                FilterChip(
+                    selected = form.location.equals(locPreset, ignoreCase = true),
+                    onClick = { onUpdateForm { it.copy(location = locPreset) } },
+                    shape = tokens.chipShape,
+                    label = { Text(shortLabel, style = MaterialTheme.typography.labelMedium) },
+                    modifier = Modifier.testTag("campaign_loc_${shortLabel.lowercase().replace(Regex("""[^a-z0-9]+"""), "_")}"),
+                )
+            }
         }
 
         // Quick Experience Presets
@@ -626,9 +667,11 @@ private fun CampaignLauncherCard(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
                 text = "Sort",
@@ -641,7 +684,33 @@ private fun CampaignLauncherCard(
                     onClick = { onUpdateForm { it.copy(sortBy = opt) } },
                     shape = tokens.chipShape,
                     label = { Text(opt.label) },
+                    modifier = Modifier.testTag("campaign_sort_${opt.name.lowercase()}"),
                 )
+            }
+        }
+
+        AnimatedVisibility(visible = form.source == JobSourcePlatform.LINKEDIN_POSTS) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Time",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                LinkedInPostDateFilter.entries.forEach { window ->
+                    FilterChip(
+                        selected = form.postDateFilter == window,
+                        onClick = { onUpdateForm { it.copy(postDateFilter = window) } },
+                        shape = tokens.chipShape,
+                        label = { Text(window.label) },
+                        modifier = Modifier.testTag("campaign_date_filter_${window.name.lowercase()}"),
+                    )
+                }
             }
         }
 
@@ -707,13 +776,30 @@ private fun CampaignLauncherCard(
             )
         }
 
-        // Direct Live Filtered Naukri & Indeed Search Links
+        // Direct Live Filtered LinkedIn Posts, Naukri & Indeed Search Links
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            AssistChip(
+                onClick = {
+                    val effectiveSort = if (form.sortBy == SortOption.BOTH) SortOption.DATE else form.sortBy
+                    val url = ApifyNormalizer.buildLinkedInPostsSearchUrl(
+                        form.jobTitles.ifBlank { "UI/UX Designer" },
+                        form.location.ifBlank { "India" },
+                        form.experienceLevel,
+                        effectiveSort,
+                    )
+                    if (NetworkSecurityValidator.isSafeBrowserUrl(url)) {
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    }
+                },
+                leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                label = { Text("Live LI Posts") },
+                modifier = Modifier.testTag("overview_li_posts_link_chip"),
+            )
             AssistChip(
                 onClick = {
                     val url = ApifyNormalizer.buildNaukriSearchUrl(

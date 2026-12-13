@@ -52,12 +52,20 @@ enum class LeadStatus(val label: String) {
 
 enum class SortOption(val label: String) {
     TOP_MATCH("Top Matched"),
-    DATE("Latest");
+    DATE("Latest"),
+    BOTH("Latest + Top Matched");
 
     companion object {
         fun fromRaw(raw: String?): SortOption =
             entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: TOP_MATCH
     }
+}
+
+enum class LinkedInPostDateFilter(val label: String, val apifyValue: String?) {
+    PAST_24H("Past 24h", "past-24h"),
+    PAST_WEEK("Past Week", "past-week"),
+    PAST_MONTH("Past Month", "past-month"),
+    ANY("Any Time", null);
 }
 
 enum class ZohoRegion(val code: String, val label: String) {
@@ -482,7 +490,8 @@ data class CampaignFormState(
     val jobTitles: String = "",
     val location: String = "India",
     val experienceLevel: String = "1-2 years",
-    val sortBy: SortOption = SortOption.TOP_MATCH,
+    val sortBy: SortOption = SortOption.BOTH,
+    val postDateFilter: LinkedInPostDateFilter = LinkedInPostDateFilter.PAST_WEEK,
     val scrapeLimit: Int = 20,
     val maxGoogleLookups: Int = 10,
     val maxEmailsCap: Int = 15,

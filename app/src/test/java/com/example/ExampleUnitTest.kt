@@ -145,4 +145,37 @@ class ExampleUnitTest {
     )
     assertTrue(indeedUrl.startsWith("https://in.indeed.com/jobs?q=Product+Designer&l=India&sort=date"))
   }
+
+  @Test
+  fun multiLocationAndLinkedInPostsSortPayloadsWork() {
+    val query = com.example.engine.ApifyNormalizer.buildExpandedLinkedInPostsQuery(
+      jobTitles = "UI/UX Designer, Product Designer",
+      location = "India, Meerut, Uttar Pradesh",
+      experience = "1-2 years",
+    )
+    assertTrue(query.contains("(\"UI/UX Designer\" OR \"Product Designer\")"))
+    assertTrue(query.contains("(\"Meerut\" OR \"Uttar Pradesh\" OR \"India\")"))
+
+    assertEquals(
+      "Meerut, Uttar Pradesh",
+      com.example.engine.ApifyNormalizer.primarySearchLocation("India, Meerut, Uttar Pradesh")
+    )
+    assertTrue(com.example.engine.ApifyNormalizer.isIndianLocation("Meerut, Uttar Pradesh"))
+
+    val meerutNaukri = com.example.engine.ApifyNormalizer.buildNaukriSearchUrl(
+      jobProfile = "Android Developer",
+      location = "India, Meerut, Uttar Pradesh",
+      experience = "1-2 years",
+      sortBy = com.example.data.SortOption.DATE,
+    )
+    assertEquals("https://www.naukri.com/android-developer-jobs-in-meerut?experience=1&sort=date", meerutNaukri)
+
+    val meerutIndeed = com.example.engine.ApifyNormalizer.buildIndeedSearchUrl(
+      jobProfile = "Android Developer",
+      location = "Meerut, Uttar Pradesh",
+      sortBy = com.example.data.SortOption.DATE,
+    )
+    assertTrue(meerutIndeed.startsWith("https://in.indeed.com/jobs?"))
+    assertTrue(meerutIndeed.contains("Meerut"))
+  }
 }

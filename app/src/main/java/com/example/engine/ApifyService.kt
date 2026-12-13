@@ -150,6 +150,65 @@ class ApifyService {
             return@withContext Result.failure(IllegalStateException("Add at least one active Apify account in Connections & Settings."))
         }
 
+        if (form.sortBy == SortOption.BOTH) {
+            val totalLimit = form.scrapeLimit.coerceAtLeast(2)
+            val latestLimit = (totalLimit + 1) / 2
+            val topLimit = (totalLimit - latestLimit).coerceAtLeast(1)
+
+            val latestResult = executeSingleSortCampaign(
+                orderedAccounts = orderedAccounts,
+                actorId = actorId,
+                form = form.copy(sortBy = SortOption.DATE, scrapeLimit = latestLimit),
+                aiRewrittenQuery = aiRewrittenQuery,
+                customPayloadOverride = customPayloadOverride,
+                onAccountOutOfCredits = onAccountOutOfCredits,
+                onActiveAccountSwitched = onActiveAccountSwitched,
+            ).getOrElse { return@withContext Result.failure(it) }
+
+            val topResult = executeSingleSortCampaign(
+                orderedAccounts = orderedAccounts,
+                actorId = actorId,
+                form = form.copy(sortBy = SortOption.TOP_MATCH, scrapeLimit = topLimit),
+                aiRewrittenQuery = aiRewrittenQuery,
+                customPayloadOverride = customPayloadOverride,
+                onAccountOutOfCredits = onAccountOutOfCredits,
+                onActiveAccountSwitched = onActiveAccountSwitched,
+            ).getOrElse { return@withContext Result.failure(it) }
+
+            val mergedItems = deduplicateApifyItems(latestResult.items + topResult.items).take(form.scrapeLimit)
+            val combinedNotes = (latestResult.failoverNotes + topResult.failoverNotes +
+                "Combined Latest (${latestResult.items.size}) + Top Matched (${topResult.items.size})")
+                .distinct()
+            return@withContext Result.success(
+                ApifyRunResult(
+                    runId = "${latestResult.runId}_${topResult.runId}",
+                    items = mergedItems,
+                    usedAccountId = topResult.usedAccountId,
+                    failoverNotes = combinedNotes,
+                )
+            )
+        }
+
+        executeSingleSortCampaign(
+            orderedAccounts = orderedAccounts,
+            actorId = actorId,
+            form = form,
+            aiRewrittenQuery = aiRewrittenQuery,
+            customPayloadOverride = customPayloadOverride,
+            onAccountOutOfCredits = onAccountOutOfCredits,
+            onActiveAccountSwitched = onActiveAccountSwitched,
+        )
+    }
+
+    private suspend fun executeSingleSortCampaign(
+        orderedAccounts: List<ApifyAccount>,
+        actorId: String,
+        form: CampaignFormState,
+        aiRewrittenQuery: String?,
+        customPayloadOverride: JSONObject?,
+        onAccountOutOfCredits: suspend (String) -> Unit,
+        onActiveAccountSwitched: suspend (String) -> Unit,
+    ): Result<ApifyRunResult> {
         val baseInput = buildCampaignInputPayload(form, aiRewrittenQuery)
         val inputJson = mergeCustomPayload(baseInput, customPayloadOverride)
         val failoverNotes = mutableListOf<String>()
@@ -161,7 +220,7 @@ class ApifyService {
                     failoverNotes.add("Switched to backup Apify account: ${account.label}")
                 }
                 val result = executeActorRun(account.token, actorId, inputJson, maxWaitSeconds = 95)
-                return@withContext Result.success(
+                return Result.success(
                     ApifyRunResult(
                         runId = result.first,
                         items = result.second,
@@ -174,10 +233,31 @@ class ApifyService {
                 onAccountOutOfCredits(account.id)
                 failoverNotes.add("${account.label} ran out of credits — failing over.")
             } catch (e: Exception) {
-                return@withContext Result.failure(e)
+                return Result.failure(e)
             }
         }
-        Result.failure(Exception("All configured Apify accounts are out of credits. Add or top up an account in Settings."))
+        return Result.failure(Exception("All configured Apify accounts are out of credits. Add or top up an account in Settings."))
+    }
+
+    private fun deduplicateApifyItems(items: List<JSONObject>): List<JSONObject> {
+        val seen = LinkedHashSet<String>()
+        val unique = mutableListOf<JSONObject>()
+        items.forEach { item ->
+            val key = listOf(
+                item.optString("post_url"),
+                item.optString("postUrl"),
+                item.optString("jobUrl"),
+                item.optString("url"),
+                item.optString("linkedinUrl"),
+                item.optString("id"),
+            ).firstOrNull { it.isNotBlank() }?.trim()?.lowercase()
+                ?: (item.optString("text").ifBlank { item.optString("description") }
+                    .trim().lowercase().take(120))
+            if (key.isBlank() || seen.add(key)) {
+                unique.add(item)
+            }
+        }
+        return unique
     }
 
     /**
@@ -394,6 +474,7 @@ class ApifyService {
         }
         val location = form.location.trim().ifBlank { "India" }
         val sortParam = if (form.sortBy == SortOption.DATE) "date" else "relevance"
+        val linkedInSortType = if (form.sortBy == SortOption.DATE) "date_posted" else "relevance"
 
         return when (form.source) {
             JobSourcePlatform.LINKEDIN_POSTS -> {
@@ -406,26 +487,33 @@ class ApifyService {
                     put("keyword", expanded)
                     put("keywords", expanded)
                     put("searchQuery", expanded)
+                    // apimaestro/linkedin-posts-search-scraper-no-cookies uses sort_type + date_filter
+                    put("sort_type", linkedInSortType)
                     put("sortBy", sortParam)
+                    form.postDateFilter.apifyValue?.let { put("date_filter", it) }
                     put("maxResults", form.scrapeLimit)
                     put("limit", form.scrapeLimit)
                 }
             }
-            JobSourcePlatform.LINKEDIN_JOBS -> JSONObject().apply {
-                put("title", titles)
-                put("keywords", titles)
-                put("location", location)
-                put("experienceLevel", form.experienceLevel)
-                put("sortBy", sortParam)
-                put("rows", form.scrapeLimit)
-                put("maxItems", form.scrapeLimit)
+            JobSourcePlatform.LINKEDIN_JOBS -> {
+                val resolvedLoc = ApifyNormalizer.primarySearchLocation(location)
+                JSONObject().apply {
+                    put("title", titles)
+                    put("keywords", titles)
+                    put("location", resolvedLoc)
+                    put("experienceLevel", form.experienceLevel)
+                    put("sortBy", sortParam)
+                    put("rows", form.scrapeLimit)
+                    put("maxItems", form.scrapeLimit)
+                }
             }
             JobSourcePlatform.NAUKRI_JOBS -> {
+                val resolvedLoc = ApifyNormalizer.primarySearchLocation(location)
                 val naukriUrl = ApifyNormalizer.buildNaukriSearchUrl(titles, location, form.experienceLevel, form.sortBy)
                 JSONObject().apply {
                     put("keyword", titles)
                     put("keywords", titles)
-                    put("location", location)
+                    put("location", resolvedLoc)
                     put("experience", form.experienceLevel)
                     put("sortBy", sortParam)
                     put("maxItems", form.scrapeLimit)
@@ -434,12 +522,13 @@ class ApifyService {
                 }
             }
             JobSourcePlatform.INDEED_JOBS -> {
+                val resolvedLoc = ApifyNormalizer.primarySearchLocation(location)
                 val indeedUrl = ApifyNormalizer.buildIndeedSearchUrl(titles, location, form.sortBy)
-                val countryCode = if ("india" in location.lowercase() || location.lowercase() in setOf("bengaluru", "bangalore", "mumbai", "delhi", "pune", "hyderabad", "noida", "gurgaon", "chennai")) "IN" else "US"
+                val countryCode = if (ApifyNormalizer.isIndianLocation(location)) "IN" else "US"
                 JSONObject().apply {
                     put("position", titles)
                     put("country", countryCode)
-                    put("location", location)
+                    put("location", resolvedLoc)
                     put("maxItems", form.scrapeLimit)
                     put("sortBy", sortParam)
                     put("parseCompanyDetails", true)

@@ -225,8 +225,62 @@ object ApifyNormalizer {
         }
     }
 
+    private val BROAD_COUNTRIES = setOf(
+        "india", "usa", "us", "united states", "uk", "united kingdom", "canada", "australia", "remote", "anywhere"
+    )
+
+    private val INDIAN_LOCATION_CUES = setOf(
+        "india", "uttar pradesh", "meerut", "noida", "greater noida", "ghaziabad",
+        "delhi", "new delhi", "delhi ncr", "ncr", "gurgaon", "gurugram", "faridabad",
+        "bengaluru", "bangalore", "mumbai", "navi mumbai", "thane", "pune", "hyderabad",
+        "chennai", "kolkata", "ahmedabad", "jaipur", "lucknow", "kanpur", "agra",
+        "varanasi", "prayagraj", "allahabad", "bareilly", "moradabad", "aligarh",
+        "chandigarh", "mohali", "indore", "bhopal", "surat", "vadodara", "nagpur",
+        "kochi", "coimbatore", "thiruvananthapuram", "bhubaneswar", "patna", "ranchi",
+        "dehradun", "haridwar", "maharashtra", "karnataka", "tamil nadu", "telangana",
+        "haryana", "gujarat", "rajasthan", "west bengal", "madhya pradesh", "punjab",
+        "kerala", "bihar", "odisha", "uttarakhand", "assam"
+    )
+
+    /**
+     * Splits multi-part locations (e.g. "India, Meerut, Uttar Pradesh") into clean unique tokens.
+     */
+    fun parseLocationHierarchy(rawLocation: String): List<String> {
+        val parts = rawLocation.split(",", "/", "|", ";", "·")
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+        val seen = LinkedHashSet<String>()
+        val result = mutableListOf<String>()
+        parts.forEach { part ->
+            if (seen.add(part.lowercase())) {
+                result.add(part)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Picks the most specific city/state first when combined with a country like "India, Meerut, Uttar Pradesh".
+     */
+    fun primarySearchLocation(rawLocation: String): String {
+        val parts = parseLocationHierarchy(rawLocation)
+        if (parts.isEmpty()) return "India"
+        val specific = parts.filterNot { it.lowercase() in BROAD_COUNTRIES }
+        return if (specific.isNotEmpty()) {
+            specific.take(2).joinToString(", ")
+        } else {
+            parts.first()
+        }
+    }
+
+    fun isIndianLocation(rawLocation: String): Boolean {
+        val lower = rawLocation.lowercase()
+        return INDIAN_LOCATION_CUES.any { cue -> cue in lower }
+    }
+
     /**
      * Builds a real, ready-to-open or Apify-ready Naukri.com search URL from the user's filters.
+     * Prioritizes specific city/state (e.g. Meerut from "India, Meerut, Uttar Pradesh").
      */
     fun buildNaukriSearchUrl(
         jobProfile: String,
@@ -240,8 +294,9 @@ object ApifyNormalizer {
             .replace(Regex("""[^a-z0-9]+"""), "-")
             .trim('-')
             .ifBlank { "jobs" }
-        val locSlug = location.trim()
-            .substringBefore(",")
+        val parts = parseLocationHierarchy(location)
+        val specificLoc = parts.firstOrNull { it.lowercase() !in BROAD_COUNTRIES } ?: parts.firstOrNull().orEmpty()
+        val locSlug = specificLoc
             .lowercase()
             .replace(Regex("""[^a-z0-9]+"""), "-")
             .trim('-')
@@ -267,9 +322,9 @@ object ApifyNormalizer {
         sortBy: com.example.data.SortOption,
     ): String {
         val role = java.net.URLEncoder.encode(jobProfile.trim().ifBlank { "Software Engineer" }, "UTF-8")
-        val loc = location.trim().ifBlank { "India" }
-        val encodedLoc = java.net.URLEncoder.encode(loc, "UTF-8")
-        val host = if ("india" in loc.lowercase() || loc.lowercase() in setOf("bengaluru", "bangalore", "mumbai", "delhi", "ncr", "pune", "hyderabad", "noida", "gurgaon", "chennai")) {
+        val formattedLoc = primarySearchLocation(location)
+        val encodedLoc = java.net.URLEncoder.encode(formattedLoc, "UTF-8")
+        val host = if (isIndianLocation(location)) {
             "https://in.indeed.com"
         } else {
             "https://www.indeed.com"
@@ -326,20 +381,53 @@ object ApifyNormalizer {
     }
 
     /**
-     * Expands hiring queries for LinkedIn Posts to surface posts with portfolio/resume/email cues.
+     * Expands hiring queries for LinkedIn Posts with multi-role and multi-location boolean OR groups
+     * (e.g. "India, Meerut, Uttar Pradesh" -> ("Meerut" OR "Uttar Pradesh" OR "India")) so posts
+     * mentioning any matching city, state, or country are surfaced reliably.
      */
     fun buildExpandedLinkedInPostsQuery(jobTitles: String, location: String, experience: String): String {
-        val role = jobTitles.trim().ifBlank { "Hiring" }
-        val loc = location.trim()
-        val exp = experience.trim()
+        val roles = jobTitles.split(",", "|", ";")
+            .map { it.trim().replace("\"", "") }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val roleClause = when {
+            roles.isEmpty() -> "\"Hiring\""
+            roles.size == 1 -> "\"${roles.first()}\""
+            else -> roles.joinToString(" OR ", prefix = "(", postfix = ")") { "\"$it\"" }
+        }
+
+        val locTokens = parseLocationHierarchy(location)
+            .sortedBy { if (it.lowercase() in BROAD_COUNTRIES) 1 else 0 }
+        val locClause = when {
+            locTokens.isEmpty() -> ""
+            locTokens.size == 1 -> "\"${locTokens.first()}\""
+            else -> locTokens.joinToString(" OR ", prefix = "(", postfix = ")") { "\"${it.replace("\"", "")}\"" }
+        }
+
+        val exp = experience.trim().replace("\"", "")
         val parts = mutableListOf(
-            "\"$role\"",
+            roleClause,
             "(\"hiring\" OR \"looking for\" OR \"open role\")",
-            "(\"resume\" OR \"portfolio\" OR \"CV\" OR \"email\" OR \"@\")"
+            "(\"resume\" OR \"portfolio\" OR \"CV\" OR \"email\" OR \"@\")",
         )
-        if (loc.isNotBlank()) parts.add("\"$loc\"")
+        if (locClause.isNotBlank()) parts.add(locClause)
         if (exp.isNotBlank()) parts.add("\"$exp\"")
         return parts.joinToString(" ")
+    }
+
+    /**
+     * Builds a direct LinkedIn Content Search URL sorted by Latest ("date_posted") or Top Matched ("relevance").
+     */
+    fun buildLinkedInPostsSearchUrl(
+        jobTitles: String,
+        location: String,
+        experience: String,
+        sortBy: com.example.data.SortOption,
+    ): String {
+        val q = buildExpandedLinkedInPostsQuery(jobTitles, location, experience)
+        val encoded = java.net.URLEncoder.encode(q, "UTF-8")
+        val sortParam = if (sortBy == com.example.data.SortOption.DATE) "%22date_posted%22" else "%22relevance%22"
+        return "https://www.linkedin.com/search/results/content/?keywords=$encoded&sortBy=$sortParam"
     }
 
     /**

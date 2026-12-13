@@ -281,7 +281,8 @@ class RelayDeskAiService(
                 - Job Profile / Titles: ${form.jobTitles}
                 - Location: ${form.location}
                 - Experience: ${form.experienceLevel}
-                - Sort Preference: ${form.sortBy.label}
+                - Sort Preference: ${form.sortBy.label} (do not override sort_type unless trained rules require a fixed sort)
+                - Time Window: ${form.postDateFilter.label}
                 - Scrape Limit: ${form.scrapeLimit}
 
                 CANDIDATE RESUME SKILLS:

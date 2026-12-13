@@ -616,7 +616,12 @@ private fun OutreachAutomationSettingsCard(
         }
 
         Text("Default Campaign Sort Order", style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             SortOption.entries.forEach { sort ->
                 FilterChip(
                     selected = preferences.defaultSortOrder.equals(sort.name, ignoreCase = true),
