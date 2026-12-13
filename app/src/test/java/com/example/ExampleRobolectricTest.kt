@@ -51,4 +51,49 @@ class ExampleRobolectricTest {
     val naukriPayload = service.buildCampaignInputPayload(naukriForm)
     assertTrue(naukriPayload.getJSONArray("startUrls").getJSONObject(0).getString("url").contains("naukri.com"))
   }
+
+  @Test
+  fun `apify mcp client normalizes urls validates https and parses sse tools and results`() {
+    val mcp = com.example.engine.ApifyMcpClient()
+
+    val validUrl = mcp.normalizeAndValidateEndpoint(
+      rawEndpoint = "https://mcp.apify.com",
+      toolsFilter = "apimaestro/linkedin-posts-search-scraper-no-cookies",
+      resolveDns = false,
+    ).getOrThrow()
+    assertTrue(validUrl.startsWith("https://mcp.apify.com?tools="))
+
+    val blockedHttp = mcp.normalizeAndValidateEndpoint("http://mcp.apify.com", "", resolveDns = false)
+    assertTrue(blockedHttp.isFailure)
+
+    val blockedLocal = mcp.normalizeAndValidateEndpoint("https://localhost/mcp", "", resolveDns = false)
+    assertTrue(blockedLocal.isFailure)
+
+    val sseBody = """
+      event: message
+      data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search-actors","description":"Search Apify Store","inputSchema":{"type":"object","properties":{"search":{"type":"string"}}}}]}}
+    """.trimIndent()
+    val rpc = mcp.extractJsonRpcPayload(sseBody, expectedId = 2)!!
+    val tools = mcp.parseToolsList(rpc)
+    assertEquals(1, tools.size)
+    assertEquals("search-actors", tools.first().name)
+
+    val callRpc = JSONObject("""
+      {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "isError": false,
+          "content": [
+            {"type": "text", "text": "[{\"title\":\"UI/UX Designer\",\"companyName\":\"Acme\",\"post_url\":\"https://linkedin.com/feed/1\",\"contactEmail\":\"hr@acme.com\"}]"}
+          ]
+        }
+      }
+    """.trimIndent())
+    val callResult = mcp.parseToolCallResult("call-actor", callRpc, "Primary")
+    assertEquals(false, callResult.isError)
+    val extracted = mcp.extractStructuredItems(callResult.outputText)
+    assertEquals(1, extracted.size)
+    assertEquals("UI/UX Designer", extracted.first().getString("title"))
+  }
 }

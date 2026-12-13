@@ -743,17 +743,24 @@ private fun MailListItemCard(
                     }
                 }
 
+                val cleanSubject = remember(message.subject) {
+                    com.example.engine.EmailContentSanitizer.decodeHtmlEntities(message.subject).trim().ifBlank { "(No Subject)" }
+                }
+                val cleanSnippet = remember(message.snippet) {
+                    com.example.engine.EmailContentSanitizer.cleanHtmlToReadableText(message.snippet)
+                }
+
                 Text(
-                    text = message.subject,
+                    text = cleanSubject,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = if (message.unread) FontWeight.Bold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
 
-                if (message.snippet.isNotBlank()) {
+                if (cleanSnippet.isNotBlank()) {
                     Text(
-                        text = message.snippet,
+                        text = cleanSnippet,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,

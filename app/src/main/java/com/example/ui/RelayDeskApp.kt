@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -247,6 +248,14 @@ private fun AuthenticatedWorkspace(
     val aiTrainingProfile by viewModel.aiTrainingProfile.collectAsStateWithLifecycle()
     val trainerMessages by viewModel.trainerMessages.collectAsStateWithLifecycle()
     val pendingTrainerAttachments by viewModel.pendingTrainerAttachments.collectAsStateWithLifecycle()
+    val mcpEndpointUrl by viewModel.mcpEndpointUrl.collectAsStateWithLifecycle()
+    val mcpToolsFilter by viewModel.mcpToolsFilter.collectAsStateWithLifecycle()
+    val mcpSessionId by viewModel.mcpSessionId.collectAsStateWithLifecycle()
+    val mcpAccountLabel by viewModel.mcpAccountLabel.collectAsStateWithLifecycle()
+    val mcpTools by viewModel.mcpTools.collectAsStateWithLifecycle()
+    val isMcpBusy by viewModel.isMcpBusy.collectAsStateWithLifecycle()
+    val mcpOutput by viewModel.mcpOutput.collectAsStateWithLifecycle()
+    val mcpLastToolName by viewModel.mcpLastToolName.collectAsStateWithLifecycle()
 
     LaunchedEffect(pendingZohoAuthCode) {
         if (!pendingZohoAuthCode.isNullOrBlank()) {
@@ -461,6 +470,7 @@ private fun AuthenticatedWorkspace(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(innerPadding)
+                            .consumeWindowInsets(innerPadding)
                     ) {
                         if (useRail) {
                             NavigationRail(
@@ -596,6 +606,21 @@ private fun AuthenticatedWorkspace(
                                 onDeleteResume = viewModel::deleteResume,
                                 onUpdatePreferences = viewModel::updatePreferences,
                                 onOpenAiStudioSettings = { openSettingsCategory(SettingsCategory.AI_STUDIO) },
+                                mcpEndpointUrl = mcpEndpointUrl,
+                                mcpToolsFilter = mcpToolsFilter,
+                                mcpSessionId = mcpSessionId,
+                                mcpAccountLabel = mcpAccountLabel,
+                                activeApifyCount = secretBundle.apifyAccounts.count { !it.outOfCredits },
+                                mcpTools = mcpTools,
+                                isMcpBusy = isMcpBusy,
+                                mcpOutput = mcpOutput,
+                                mcpLastToolName = mcpLastToolName,
+                                onConnectMcp = viewModel::connectApifyMcp,
+                                onRunMcpTool = viewModel::runApifyMcpTool,
+                                onAskAiRunMcp = viewModel::askAiToRunApifyMcp,
+                                onImportMcpLeads = viewModel::importMcpOutputAsLeads,
+                                onClearMcpOutput = viewModel::clearMcpOutput,
+                                onOpenApiKeysSettings = { openSettingsCategory(SettingsCategory.API_KEYS) },
                             )
                             else -> SettingsScreen(
                                 ownerEmail = ownerEmail,

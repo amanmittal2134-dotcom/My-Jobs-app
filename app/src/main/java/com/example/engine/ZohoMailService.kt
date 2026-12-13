@@ -339,11 +339,15 @@ class ZohoMailService {
                         messageId = m.optString("messageId"),
                         folderId = m.optString("folderId", folderId),
                         folderType = if (sentFolder) "SENT" else "INBOX",
-                        fromAddress = m.optString("fromAddress").ifBlank { m.optString("sender") },
-                        toAddress = m.optString("toAddress"),
-                        ccAddress = m.optString("ccAddress"),
-                        subject = m.optString("subject").ifBlank { "(No Subject)" },
-                        snippet = stripHtml(m.optString("summary")),
+                        fromAddress = EmailContentSanitizer.cleanAddressField(
+                            m.optString("fromAddress").ifBlank { m.optString("sender") }
+                        ),
+                        toAddress = EmailContentSanitizer.cleanAddressField(m.optString("toAddress")),
+                        ccAddress = EmailContentSanitizer.cleanAddressField(m.optString("ccAddress")),
+                        subject = EmailContentSanitizer.decodeHtmlEntities(
+                            m.optString("subject")
+                        ).trim().ifBlank { "(No Subject)" },
+                        snippet = EmailContentSanitizer.cleanHtmlToReadableText(m.optString("summary")),
                         receivedTimeMs = m.optString("receivedTime").toLongOrNull() ?: m.optLong("receivedTime", 0L),
                         unread = m.optString("status") == "0",
                         hasAttachment = m.optString("hasAttachment") == "1",
@@ -366,32 +370,53 @@ class ZohoMailService {
         message: MailMessage,
         onCredentialsUpdated: suspend (ZohoCredentials) -> Unit,
     ): Result<String> = withContext(Dispatchers.IO) {
-        if (message.bodyText.isNotBlank()) return@withContext Result.success(message.bodyText)
+        if (message.bodyText.isNotBlank()) {
+            return@withContext Result.success(EmailContentSanitizer.cleanHtmlToReadableText(message.bodyText))
+        }
         val fresh = ensureFreshCredentials(creds, onCredentialsUpdated).getOrElse {
             return@withContext Result.failure(it)
         }
+        val fallbackSnippet = EmailContentSanitizer.cleanHtmlToReadableText(message.snippet)
         if (fresh.authModeEnum == ZohoAuthMode.SMTP_IMAP) {
-            return@withContext Result.success(message.snippet.ifBlank { "Open in Zoho Mail to view full HTML message." })
+            return@withContext Result.success(fallbackSnippet.ifBlank { "Open in Zoho Mail to view full HTML message." })
         }
 
         try {
-            val url = "${fresh.regionEnum.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/folders/${message.folderId}/messages/${message.messageId}/content"
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Zoho-oauthtoken ${fresh.accessToken}")
-                .get()
-                .build()
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                val json = safeJson(body)
-                if (!resp.isSuccessful || json == null) {
-                    return@withContext Result.failure(Exception("Could not load full email body."))
+            val urls = buildList {
+                if (message.folderId.isNotBlank()) {
+                    add("${fresh.regionEnum.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/folders/${message.folderId}/messages/${message.messageId}/content")
                 }
-                val content = json.optJSONObject("data")?.optString("content").orEmpty()
-                Result.success(stripHtml(content).ifBlank { message.snippet })
+                add("${fresh.regionEnum.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/messages/${message.messageId}/content")
+            }
+            for (url in urls) {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Zoho-oauthtoken ${fresh.accessToken}")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    val json = safeJson(body)
+                    if (resp.isSuccessful && json != null) {
+                        val content = json.optJSONObject("data")?.optString("content").orEmpty()
+                        val cleaned = EmailContentSanitizer.cleanHtmlToReadableText(content)
+                        if (cleaned.isNotBlank()) {
+                            return@withContext Result.success(cleaned)
+                        }
+                    }
+                }
+            }
+            if (fallbackSnippet.isNotBlank()) {
+                Result.success(fallbackSnippet)
+            } else {
+                Result.success("This email uses rich HTML or image-only layout. Open in Zoho Mail for full view.")
             }
         } catch (_: Exception) {
-            Result.failure(Exception("Timed out reading email body. Please retry."))
+            if (fallbackSnippet.isNotBlank()) {
+                Result.success(fallbackSnippet)
+            } else {
+                Result.failure(Exception("Timed out reading email body. Please retry."))
+            }
         }
     }
 
@@ -938,9 +963,9 @@ class ZohoMailService {
                                 messageId = "${folder}_$currentId",
                                 folderId = folder,
                                 folderType = if (sentFolder) "SENT" else "INBOX",
-                                fromAddress = from.ifBlank { creds.accountEmail },
-                                toAddress = to,
-                                subject = subject.ifBlank { "(No Subject)" },
+                                fromAddress = EmailContentSanitizer.cleanAddressField(from).ifBlank { creds.accountEmail },
+                                toAddress = EmailContentSanitizer.cleanAddressField(to),
+                                subject = EmailContentSanitizer.decodeHtmlEntities(subject).trim().ifBlank { "(No Subject)" },
                                 snippet = "Synced via Zoho IMAP ($folder)",
                                 receivedTimeMs = System.currentTimeMillis(),
                             )
@@ -985,14 +1010,7 @@ class ZohoMailService {
     }
 
     private fun stripHtml(raw: String): String =
-        raw.replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), "\n")
-            .replace(Regex("""<[^>]+>"""), " ")
-            .replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace(Regex("""[ \t]+"""), " ")
-            .trim()
+        EmailContentSanitizer.cleanHtmlToReadableText(raw)
 
     private fun extractZohoErrorKey(json: JSONObject?): String {
         if (json == null) return ""

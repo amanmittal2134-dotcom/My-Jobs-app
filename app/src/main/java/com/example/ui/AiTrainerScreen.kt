@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Psychology
@@ -58,7 +59,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -87,12 +88,14 @@ import com.example.data.BUILT_IN_FIREBASE_AI_ID
 import com.example.data.ResumeRecord
 import com.example.data.TrainerAttachment
 import com.example.data.WorkspacePreferences
+import com.example.engine.McpToolInfo
 import com.example.ui.theme.SemanticSuccess
 
 private enum class TrainerStudioTab(val label: String) {
     CHAT("Train Chat"),
     INSTRUCTIONS("Instructions"),
     RESUME_INFO("Resume & Info"),
+    APIFY_MCP("Apify MCP"),
 }
 
 private val QUICK_TEACH_STARTERS = listOf(
@@ -126,6 +129,21 @@ fun AiTrainerScreen(
     onDeleteResume: (String) -> Unit,
     onUpdatePreferences: ((WorkspacePreferences) -> WorkspacePreferences) -> Unit,
     onOpenAiStudioSettings: () -> Unit,
+    mcpEndpointUrl: String = "https://mcp.apify.com",
+    mcpToolsFilter: String = "",
+    mcpSessionId: String? = null,
+    mcpAccountLabel: String = "",
+    activeApifyCount: Int = 0,
+    mcpTools: List<McpToolInfo> = emptyList(),
+    isMcpBusy: Boolean = false,
+    mcpOutput: String = "",
+    mcpLastToolName: String = "",
+    onConnectMcp: (String, String) -> Unit = { _, _ -> },
+    onRunMcpTool: (String, String) -> Unit = { _, _ -> },
+    onAskAiRunMcp: (String, String?) -> Unit = { _, _ -> },
+    onImportMcpLeads: () -> Unit = {},
+    onClearMcpOutput: () -> Unit = {},
+    onOpenApiKeysSettings: () -> Unit = {},
 ) {
     var activeTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var selectedEngineId by rememberSaveable { mutableStateOf(BUILT_IN_FIREBASE_AI_ID) }
@@ -269,16 +287,18 @@ fun AiTrainerScreen(
             }
         }
 
-        // 3-Segment Studio Tabs
-        PrimaryTabRow(
+        // 4-Segment Studio Tabs
+        PrimaryScrollableTabRow(
             selectedTabIndex = activeTabIndex,
-            containerColor = MaterialTheme.colorScheme.surface,
+            edgePadding = 12.dp,
+            containerColor = if (tokens.isLiquidGlass) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surface,
         ) {
             TrainerStudioTab.entries.forEachIndexed { idx, tab ->
                 val icon = when (tab) {
                     TrainerStudioTab.CHAT -> Icons.Default.AutoAwesome
                     TrainerStudioTab.INSTRUCTIONS -> Icons.AutoMirrored.Filled.Rule
                     TrainerStudioTab.RESUME_INFO -> Icons.Default.Description
+                    TrainerStudioTab.APIFY_MCP -> Icons.Default.Extension
                 }
                 Tab(
                     selected = activeTabIndex == idx,
@@ -323,7 +343,7 @@ fun AiTrainerScreen(
                     onAddManualRule = onAddManualRule,
                     onRemoveRule = onRemoveRule,
                 )
-                else -> TrainerResumeAndKnowledgeTab(
+                2 -> TrainerResumeAndKnowledgeTab(
                     profile = trainingProfile,
                     preferences = preferences,
                     resumes = resumes,
@@ -335,6 +355,23 @@ fun AiTrainerScreen(
                         onUpdateTrainingProfile { it.copy(knowledgeBaseText = newText) }
                     },
                     onUpdatePreferences = onUpdatePreferences,
+                )
+                else -> TrainerApifyMcpTab(
+                    endpointUrl = mcpEndpointUrl,
+                    toolsFilter = mcpToolsFilter,
+                    sessionId = mcpSessionId,
+                    accountLabel = mcpAccountLabel,
+                    activeApifyCount = activeApifyCount,
+                    mcpTools = mcpTools,
+                    isMcpBusy = isMcpBusy,
+                    mcpOutput = mcpOutput,
+                    mcpLastToolName = mcpLastToolName,
+                    onConnectMcp = onConnectMcp,
+                    onRunMcpTool = onRunMcpTool,
+                    onAskAiRunMcp = { goal -> onAskAiRunMcp(goal, selectedEngineId) },
+                    onImportLeadsFromOutput = onImportMcpLeads,
+                    onClearOutput = onClearMcpOutput,
+                    onOpenApiKeys = onOpenApiKeysSettings,
                 )
             }
         }

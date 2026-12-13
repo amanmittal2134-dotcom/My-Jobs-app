@@ -178,4 +178,63 @@ class ExampleUnitTest {
     assertTrue(meerutIndeed.startsWith("https://in.indeed.com/jobs?"))
     assertTrue(meerutIndeed.contains("Meerut"))
   }
+
+  @Test
+  fun apifyMcpEndpointNormalizationAndValidation() {
+    val mcp = com.example.engine.ApifyMcpClient()
+    val defaultUrl = mcp.normalizeAndValidateEndpoint("", "", resolveDns = false).getOrThrow()
+    assertEquals("https://mcp.apify.com", defaultUrl)
+
+    val withTools = mcp.normalizeAndValidateEndpoint(
+      rawEndpoint = "https://mcp.apify.com",
+      toolsFilter = "apimaestro/linkedin-posts-search-scraper-no-cookies",
+      resolveDns = false,
+    ).getOrThrow()
+    assertTrue(withTools.startsWith("https://mcp.apify.com?tools="))
+    assertTrue(withTools.contains("linkedin-posts-search-scraper-no-cookies"))
+
+    assertTrue(mcp.normalizeAndValidateEndpoint("http://mcp.apify.com", "", resolveDns = false).isFailure)
+    assertTrue(mcp.normalizeAndValidateEndpoint("https://127.0.0.1/mcp", "", resolveDns = false).isFailure)
+  }
+
+  @Test
+  fun emailContentSanitizerFixesCssEntitiesSpacingAndPlaceholders() {
+    val cssOnlyTruncatedSummary = """
+      <style>
+      div.zm_7844452204769392636_parse_4841542089881145194 { margin: 0; padding: 0; width: 100%!important }
+      div.zm_7844452204769392636_parse_4841542089881145194 table { border-collapse: collapse }
+      div.zm_7844452204769392636_parse_4841542089881145194 img { border: 0; outline: none; text-decoration: none }
+    """.trimIndent()
+    assertEquals("", com.example.engine.EmailContentSanitizer.cleanHtmlToReadableText(cssOnlyTruncatedSummary))
+
+    val spacedHtmlEmail = """
+      <html><head><style>.zm_1 { margin: 0; }</style></head>
+      <body>
+        <table>
+          <tr>
+            <td>
+              <p>Hey Aman,</p>
+            </td>
+          </tr>
+          <tr><td>&nbsp;</td></tr>
+          <tr><td>&nbsp;</td></tr>
+          <tr><td>&nbsp;</td></tr>
+          <tr>
+            <td>
+              <p>Most recruiters don&rsquo;t go beyond page 2.</p>
+            </td>
+          </tr>
+        </table>
+      </body></html>
+    """.trimIndent()
+    val cleanedBody = com.example.engine.EmailContentSanitizer.cleanHtmlToReadableText(spacedHtmlEmail)
+    assertEquals("Hey Aman,\n\nMost recruiters don\u2019t go beyond page 2.", cleanedBody)
+
+    // Entity-encoded Zoho addresses & "Not Provided" placeholders
+    assertEquals("harish@cyborn.in", com.example.engine.EmailContentSanitizer.cleanAddressField("&lt;harish@cyborn.in&gt;"))
+    assertEquals("Harish", com.example.engine.EmailContentSanitizer.senderDisplayName("&lt;harish@cyborn.in&gt;"))
+    assertEquals("HA", com.example.engine.EmailContentSanitizer.senderInitials("&lt;harish@cyborn.in&gt;"))
+    assertEquals("harish@cyborn.in", com.example.engine.EmailContentSanitizer.extractRawEmail("&lt;harish@cyborn.in&gt;"))
+    assertEquals("", com.example.engine.EmailContentSanitizer.cleanAddressField("Not Provided"))
+  }
 }

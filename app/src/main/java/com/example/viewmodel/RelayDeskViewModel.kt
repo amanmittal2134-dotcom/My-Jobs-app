@@ -38,9 +38,11 @@ import com.example.data.ZohoAuthMode
 import com.example.data.ZohoCredentials
 import com.example.data.ZohoRegion
 import com.example.data.toFriendlyMessage
+import com.example.engine.ApifyMcpClient
 import com.example.engine.ApifyNormalizer
 import com.example.engine.ApifyService
 import com.example.engine.ContactDiscoveryEngine
+import com.example.engine.McpToolInfo
 import com.example.engine.PdfResumeExtractor
 import com.example.engine.RelayDeskAiService
 import com.example.engine.ZohoMailService
@@ -82,6 +84,7 @@ class RelayDeskViewModel(
     private val zohoMailService: ZohoMailService,
     private val aiService: RelayDeskAiService,
     private val currentUserId: String,
+    private val mcpClient: ApifyMcpClient = ApifyMcpClient(),
 ) : ViewModel() {
 
     // --- SYNCED FIRESTORE STREAMS (Two-tier error unwrapping) ---
@@ -258,6 +261,32 @@ class RelayDeskViewModel(
 
     private val _pendingTrainerAttachments = MutableStateFlow<List<TrainerAttachment>>(emptyList())
     val pendingTrainerAttachments: StateFlow<List<TrainerAttachment>> = _pendingTrainerAttachments.asStateFlow()
+
+    // --- APIFY MCP (MODEL CONTEXT PROTOCOL) STATES ---
+
+    private val _mcpEndpointUrl = MutableStateFlow(ApifyMcpClient.DEFAULT_MCP_ENDPOINT)
+    val mcpEndpointUrl: StateFlow<String> = _mcpEndpointUrl.asStateFlow()
+
+    private val _mcpToolsFilter = MutableStateFlow("")
+    val mcpToolsFilter: StateFlow<String> = _mcpToolsFilter.asStateFlow()
+
+    private val _mcpSessionId = MutableStateFlow<String?>(null)
+    val mcpSessionId: StateFlow<String?> = _mcpSessionId.asStateFlow()
+
+    private val _mcpAccountLabel = MutableStateFlow("")
+    val mcpAccountLabel: StateFlow<String> = _mcpAccountLabel.asStateFlow()
+
+    private val _mcpTools = MutableStateFlow<List<McpToolInfo>>(emptyList())
+    val mcpTools: StateFlow<List<McpToolInfo>> = _mcpTools.asStateFlow()
+
+    private val _isMcpBusy = MutableStateFlow(false)
+    val isMcpBusy: StateFlow<Boolean> = _isMcpBusy.asStateFlow()
+
+    private val _mcpOutput = MutableStateFlow("")
+    val mcpOutput: StateFlow<String> = _mcpOutput.asStateFlow()
+
+    private val _mcpLastToolName = MutableStateFlow("")
+    val mcpLastToolName: StateFlow<String> = _mcpLastToolName.asStateFlow()
 
     private var queueJob: Job? = null
 
@@ -2159,6 +2188,209 @@ class RelayDeskViewModel(
                 }
             }
             _isAiBusy.value = false
+        }
+    }
+
+    // --- APIFY MCP ACTIONS ---
+
+    fun connectApifyMcp(
+        endpointUrl: String = _mcpEndpointUrl.value,
+        toolsFilter: String = _mcpToolsFilter.value,
+    ) {
+        val cleanEndpoint = endpointUrl.trim().ifBlank { ApifyMcpClient.DEFAULT_MCP_ENDPOINT }
+        val cleanTools = toolsFilter.trim()
+        _mcpEndpointUrl.value = cleanEndpoint
+        _mcpToolsFilter.value = cleanTools
+
+        viewModelScope.launch {
+            _isMcpBusy.value = true
+            val accounts = secretBundle.value.apifyAccounts
+            mcpClient.connectAndListTools(
+                accounts = accounts,
+                rawEndpointUrl = cleanEndpoint,
+                toolsFilter = cleanTools,
+                onAccountOutOfCredits = { accId -> markApifyAccountOutOfCredits(accId) },
+                onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
+            ).onSuccess { conn ->
+                _mcpSessionId.value = conn.sessionId
+                _mcpTools.value = conn.tools
+                _mcpAccountLabel.value = conn.accountLabel
+                postSuccess("Apify MCP connected (${conn.accountLabel}) · ${conn.tools.size} tools ready.")
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Could not connect to Apify MCP."))
+            }
+            _isMcpBusy.value = false
+        }
+    }
+
+    fun runApifyMcpTool(toolName: String, argumentsJsonText: String) {
+        val cleanTool = toolName.trim()
+        if (cleanTool.isBlank()) {
+            postError("Select an Apify MCP tool first.")
+            return
+        }
+        val argsJson = runCatching {
+            val raw = argumentsJsonText.trim().ifBlank { "{}" }
+            JSONObject(raw)
+        }.getOrElse {
+            postError("Tool arguments must be valid JSON (e.g. {\"search\": \"linkedin scraper\"}).")
+            return
+        }
+
+        viewModelScope.launch {
+            _isMcpBusy.value = true
+            val accounts = secretBundle.value.apifyAccounts
+            mcpClient.callTool(
+                accounts = accounts,
+                rawEndpointUrl = _mcpEndpointUrl.value,
+                toolsFilter = _mcpToolsFilter.value,
+                sessionId = _mcpSessionId.value,
+                toolName = cleanTool,
+                arguments = argsJson,
+                onAccountOutOfCredits = { accId -> markApifyAccountOutOfCredits(accId) },
+                onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
+            ).onSuccess { result ->
+                _mcpLastToolName.value = result.toolName
+                _mcpOutput.value = result.outputText
+                if (!result.updatedSessionId.isNullOrBlank()) {
+                    _mcpSessionId.value = result.updatedSessionId
+                }
+                if (result.accountLabel.isNotBlank()) {
+                    _mcpAccountLabel.value = result.accountLabel
+                }
+                if (result.isError) {
+                    postError("MCP tool ${result.toolName} reported an error.")
+                } else {
+                    postSuccess("Ran ${result.toolName} via Apify MCP.")
+                }
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Apify MCP tool call failed."))
+            }
+            _isMcpBusy.value = false
+        }
+    }
+
+    fun askAiToRunApifyMcp(
+        goal: String,
+        providerIdOverride: String? = null,
+    ) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isBlank()) {
+            postError("Enter a goal for the AI MCP Agent (e.g. \"Find LinkedIn jobs scraper actors\").")
+            return
+        }
+
+        viewModelScope.launch {
+            _isMcpBusy.value = true
+            _isAiBusy.value = true
+            try {
+                val accounts = secretBundle.value.apifyAccounts
+                var availableTools = _mcpTools.value
+                if (availableTools.isEmpty()) {
+                    val conn = mcpClient.connectAndListTools(
+                        accounts = accounts,
+                        rawEndpointUrl = _mcpEndpointUrl.value,
+                        toolsFilter = _mcpToolsFilter.value,
+                        onAccountOutOfCredits = { accId -> markApifyAccountOutOfCredits(accId) },
+                        onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
+                    ).getOrElse { err ->
+                        postError(err.toFriendlyMessage("Could not connect to Apify MCP."))
+                        return@launch
+                    }
+                    _mcpSessionId.value = conn.sessionId
+                    _mcpTools.value = conn.tools
+                    _mcpAccountLabel.value = conn.accountLabel
+                    availableTools = conn.tools
+                }
+
+                val bundle = secretStore.getBundle()
+                val effectiveProvider = when {
+                    providerIdOverride == BUILT_IN_FIREBASE_AI_ID -> null
+                    !providerIdOverride.isNullOrBlank() ->
+                        bundle.aiProviders.firstOrNull { it.id == providerIdOverride && it.enabled }
+                    else -> resolveProviderForTask(AiTaskType.PLAYGROUND_RESEARCH)
+                }
+
+                val plan = aiService.planMcpToolCall(
+                    goal = cleanGoal,
+                    tools = availableTools,
+                    form = _campaignForm.value,
+                    training = aiTrainingProfile.value,
+                    resume = getDefaultResume(),
+                    selectedProvider = effectiveProvider,
+                ).getOrElse { err ->
+                    postError(err.toFriendlyMessage("AI could not plan an MCP tool call."))
+                    return@launch
+                }
+
+                val argsObj = runCatching { JSONObject(plan.argumentsJson) }.getOrDefault(JSONObject())
+                val callResult = mcpClient.callTool(
+                    accounts = accounts,
+                    rawEndpointUrl = _mcpEndpointUrl.value,
+                    toolsFilter = _mcpToolsFilter.value,
+                    sessionId = _mcpSessionId.value,
+                    toolName = plan.toolName,
+                    arguments = argsObj,
+                    onAccountOutOfCredits = { accId -> markApifyAccountOutOfCredits(accId) },
+                    onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
+                ).getOrElse { err ->
+                    postError(err.toFriendlyMessage("AI planned ${plan.toolName}, but MCP call failed."))
+                    return@launch
+                }
+
+                _mcpLastToolName.value = callResult.toolName
+                val header = buildString {
+                    appendLine("AI Plan: ${plan.toolName}")
+                    if (plan.rationale.isNotBlank()) appendLine("Why: ${plan.rationale}")
+                    appendLine("Args: ${argsObj.toString()}")
+                    appendLine("--- MCP Output ---")
+                    append(callResult.outputText)
+                }
+                _mcpOutput.value = header
+                if (!callResult.updatedSessionId.isNullOrBlank()) {
+                    _mcpSessionId.value = callResult.updatedSessionId
+                }
+                postSuccess("AI executed ${callResult.toolName} via Apify MCP.")
+            } finally {
+                _isAiBusy.value = false
+                _isMcpBusy.value = false
+            }
+        }
+    }
+
+    fun clearMcpOutput() {
+        _mcpOutput.value = ""
+        _mcpLastToolName.value = ""
+    }
+
+    fun importMcpOutputAsLeads() {
+        val raw = _mcpOutput.value
+        val items = mcpClient.extractStructuredItems(raw)
+        if (items.isEmpty()) {
+            postInfo("No structured job/post items found in the latest MCP output to import.")
+            return
+        }
+        viewModelScope.launch {
+            var imported = 0
+            val existingUrls = leads.value.mapNotNull { it.jobUrl.trim().takeIf { u -> u.isNotBlank() } }.toSet()
+            val runTag = "mcp_${System.currentTimeMillis().toString().takeLast(6)}"
+            items.take(50).forEach { json ->
+                val lead = contactDiscovery.parseRawApifyItem(
+                    item = json,
+                    source = _campaignForm.value.source,
+                    apifyRunId = runTag,
+                )
+                val isDupUrl = lead.jobUrl.isNotBlank() && lead.jobUrl.trim() in existingUrls
+                if (!isDupUrl && (lead.jobTitle.isNotBlank() || lead.companyName.isNotBlank())) {
+                    repository.addLead(lead)
+                    imported++
+                }
+            }
+            if (imported > 0) {
+                postSuccess("Imported $imported leads from Apify MCP output into your Leads tab!")
+            } else {
+                postInfo("Matched items were already in your Leads tab or lacked role/company fields.")
+            }
         }
     }
 

@@ -69,6 +69,12 @@ data class AiLeadEvaluation(
     val reason: String,
 )
 
+data class AiMcpToolPlan(
+    val toolName: String,
+    val argumentsJson: String,
+    val rationale: String,
+)
+
 /**
  * Unified AI orchestration service.
  * Injects the user's synced AiTrainingProfile (master instructions, tone, custom prompts,
@@ -147,6 +153,14 @@ class RelayDeskAiService(
         )
     )
 
+    private val mcpPlanSchema = Schema.obj(
+        properties = mapOf(
+            "toolName" to Schema.string(description = "Exact name of one of the available MCP tools to invoke"),
+            "argumentsJson" to Schema.string(description = "Valid JSON object string matching that tool's inputSchema"),
+            "rationale" to Schema.string(description = "Brief 1-sentence explanation of why this MCP tool and arguments were chosen"),
+        )
+    )
+
     private fun structuredConfig(schema: Schema, level: ThinkingLevel, maxTokens: Int = 4096) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = schema
@@ -194,6 +208,12 @@ class RelayDeskAiService(
     }
     private val fallbackTrainingChatModel by lazy {
         Firebase.ai.generativeModel(FALLBACK_MODEL, structuredConfig(trainingChatSchema, ThinkingLevel.MINIMAL))
+    }
+    private val primaryMcpPlanModel by lazy {
+        Firebase.ai.generativeModel(PRIMARY_MODEL, structuredConfig(mcpPlanSchema, ThinkingLevel.LOW))
+    }
+    private val fallbackMcpPlanModel by lazy {
+        Firebase.ai.generativeModel(FALLBACK_MODEL, structuredConfig(mcpPlanSchema, ThinkingLevel.MINIMAL))
     }
     private val primaryFreeformModel by lazy {
         Firebase.ai.generativeModel(PRIMARY_MODEL, freeformConfig(ThinkingLevel.LOW))
@@ -698,6 +718,86 @@ class RelayDeskAiService(
         } catch (e: Exception) {
             Log.e(TAG, "sendTrainingChatMessage failed", e)
             Result.failure(Exception(e.localizedMessage ?: "AI Trainer could not respond."))
+        }
+    }
+
+    /**
+     * Picks the best Apify MCP tool and constructs a valid JSON arguments payload from plain English.
+     */
+    suspend fun planMcpToolCall(
+        goal: String,
+        tools: List<McpToolInfo>,
+        form: CampaignFormState,
+        training: AiTrainingProfile?,
+        resume: ResumeRecord?,
+        selectedProvider: AiProviderProfile? = null,
+    ): Result<AiMcpToolPlan> {
+        if (goal.isBlank()) {
+            return Result.failure(IllegalArgumentException("Enter what you want the Apify MCP agent to do."))
+        }
+        if (tools.isEmpty()) {
+            return Result.failure(IllegalStateException("Connect to Apify MCP first so tools are loaded."))
+        }
+        return try {
+            val trainingBlock = buildTrainingContextBlock(training, training?.jobFilterPrompt.orEmpty())
+            val toolsCatalog = tools.take(25).joinToString("\n\n") { t ->
+                "TOOL: ${t.name}\nDESC: ${t.description.take(240)}\nSCHEMA: ${t.inputSchemaJson.take(900)}"
+            }
+            val prompt = """
+                You are RelayDesk's Apify MCP Tool Agent. Choose the SINGLE best MCP tool from the catalog below and build valid JSON arguments matching its inputSchema to fulfill the user's goal.
+                Return STRICT JSON:
+                {
+                  "toolName": "exact tool name from catalog",
+                  "argumentsJson": "{\"key\": \"value\"}",
+                  "rationale": "1 short sentence explaining your choice"
+                }
+
+                USER GOAL:
+                ${goal.trim()}
+
+                ACTIVE CAMPAIGN DEFAULTS:
+                - Titles: ${form.jobTitles}
+                - Location: ${form.location}
+                - Experience: ${form.experienceLevel}
+                - Scrape Limit: ${form.scrapeLimit}
+
+                CANDIDATE SKILLS:
+                ${resume?.extractedSkills?.take(12)?.joinToString(", ").orEmpty().ifBlank { "(none)" }}
+
+                $trainingBlock
+
+                AVAILABLE APIFY MCP TOOLS:
+                $toolsCatalog
+            """.trimIndent()
+
+            val (jsonStr, _) = executeStructuredWithRouter(
+                selectedProvider = selectedProvider,
+                systemPrompt = "Return valid raw JSON matching {toolName, argumentsJson, rationale}.",
+                prompt = prompt,
+                primary = primaryMcpPlanModel,
+                fallback = fallbackMcpPlanModel,
+            )
+            val obj = JSONObject(jsonStr)
+            val chosenTool = obj.optString("toolName").trim()
+                .takeIf { candidate -> tools.any { it.name == candidate } }
+                ?: tools.first().name
+            val rawArgs = obj.optString("argumentsJson").trim().ifBlank { "{}" }
+            val normalizedArgs = runCatching { JSONObject(rawArgs).toString(2) }.getOrDefault("{}")
+
+            Result.success(
+                AiMcpToolPlan(
+                    toolName = chosenTool,
+                    argumentsJson = normalizedArgs,
+                    rationale = obj.optString("rationale").trim(),
+                )
+            )
+        } catch (e: TimeoutCancellationException) {
+            Result.failure(Exception("AI MCP planner timed out. Try picking a tool manually or retrying."))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "planMcpToolCall failed", e)
+            Result.failure(Exception(e.localizedMessage ?: "Could not plan Apify MCP tool call."))
         }
     }
 

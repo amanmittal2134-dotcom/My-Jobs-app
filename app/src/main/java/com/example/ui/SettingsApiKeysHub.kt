@@ -193,6 +193,7 @@ fun SettingsApiKeysHub(
                 ) {
                     KeyStatusChip("Firebase AI Logic", true, "Built-in")
                     KeyStatusChip("Apify Pool", activeApifyCount > 0, "$activeApifyCount active")
+                    KeyStatusChip("Apify MCP", activeApifyCount > 0, if (activeApifyCount > 0) "Ready" else "Needs Apify")
                     KeyStatusChip("Zoho Mail", zohoCredentials.isReadyToSend, if (zohoCredentials.isReadyToSend) "Connected" else "Setup")
                     KeyStatusChip("Serper.dev", extraApiKeys.serperApiKey.isNotBlank(), if (extraApiKeys.serperApiKey.isNotBlank()) "Saved" else "Optional")
                     KeyStatusChip("Google CSE", extraApiKeys.googleCseApiKey.isNotBlank() && extraApiKeys.googleCseCx.isNotBlank(), if (extraApiKeys.googleCseApiKey.isNotBlank()) "Saved" else "Optional")

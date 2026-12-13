@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -76,6 +77,7 @@ import com.example.data.LocalMailDraft
 import com.example.data.MailMessage
 import com.example.data.ResumeRecord
 import com.example.data.ZohoCredentials
+import com.example.engine.EmailContentSanitizer
 import com.example.ui.theme.SemanticDanger
 import com.example.ui.theme.SemanticSuccess
 import com.example.ui.theme.SemanticWarning
@@ -120,8 +122,17 @@ fun FullMailReaderPane(
     var showDeleteConfirm by remember(message.messageId) { mutableStateOf(false) }
 
     val primaryAddress = if (message.folderType == "SENT") message.toAddress else message.fromAddress
+    val cleanFromAddress = remember(message.fromAddress) { EmailContentSanitizer.cleanAddressField(message.fromAddress) }
+    val cleanToAddress = remember(message.toAddress) { EmailContentSanitizer.cleanAddressField(message.toAddress) }
+    val cleanCcAddress = remember(message.ccAddress) { EmailContentSanitizer.cleanAddressField(message.ccAddress) }
+    val cleanSubject = remember(message.subject) {
+        EmailContentSanitizer.decodeHtmlEntities(message.subject).trim().ifBlank { "(No Subject)" }
+    }
     val displayName = remember(primaryAddress) { senderDisplayName(primaryAddress) }
     val cleanReplyEmail = remember(primaryAddress) { extractRawEmail(primaryAddress) }
+    val displayBodyText = remember(bodyText, message.snippet) {
+        EmailContentSanitizer.cleanHtmlToReadableText(bodyText.ifBlank { message.snippet })
+    }
     val fullTimestamp = remember(message.receivedTimeMs) {
         if (message.receivedTimeMs > 0L) {
             SimpleDateFormat("EEE, MMM d, yyyy · h:mm a", Locale.getDefault()).format(Date(message.receivedTimeMs))
@@ -129,8 +140,10 @@ fun FullMailReaderPane(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
@@ -188,8 +201,8 @@ fun FullMailReaderPane(
                             onReply(
                                 ComposeEmailRequest(
                                     to = cleanReplyEmail,
-                                    subject = if (message.subject.startsWith("Re:", true)) message.subject else "Re: ${message.subject}",
-                                    incomingContext = bodyText.ifBlank { message.snippet },
+                                    subject = if (cleanSubject.startsWith("Re:", true)) cleanSubject else "Re: $cleanSubject",
+                                    incomingContext = displayBodyText,
                                     attachResume = true,
                                 )
                             )
@@ -202,15 +215,15 @@ fun FullMailReaderPane(
                         Spacer(Modifier.width(6.dp))
                         Text("Reply")
                     }
-                    if (message.ccAddress.isNotBlank()) {
+                    if (cleanCcAddress.isNotBlank()) {
                         FilledTonalButton(
                             onClick = {
                                 onReply(
                                     ComposeEmailRequest(
                                         to = cleanReplyEmail,
-                                        cc = message.ccAddress,
-                                        subject = if (message.subject.startsWith("Re:", true)) message.subject else "Re: ${message.subject}",
-                                        incomingContext = bodyText.ifBlank { message.snippet },
+                                        cc = cleanCcAddress,
+                                        subject = if (cleanSubject.startsWith("Re:", true)) cleanSubject else "Re: $cleanSubject",
+                                        incomingContext = displayBodyText,
                                         attachResume = true,
                                     )
                                 )
@@ -225,9 +238,9 @@ fun FullMailReaderPane(
                             onReply(
                                 ComposeEmailRequest(
                                     to = "",
-                                    subject = if (message.subject.startsWith("Fwd:", true)) message.subject else "Fwd: ${message.subject}",
-                                    body = "\n\n---------- Forwarded message ----------\nFrom: ${message.fromAddress}\nSubject: ${message.subject}\n\n${bodyText.ifBlank { message.snippet }}",
-                                    incomingContext = bodyText.ifBlank { message.snippet },
+                                    subject = if (cleanSubject.startsWith("Fwd:", true)) cleanSubject else "Fwd: $cleanSubject",
+                                    body = "\n\n---------- Forwarded message ----------\nFrom: ${cleanFromAddress.ifBlank { message.fromAddress }}\nSubject: $cleanSubject\n\n$displayBodyText",
+                                    incomingContext = displayBodyText,
                                     attachResume = false,
                                 )
                             )
@@ -257,7 +270,7 @@ fun FullMailReaderPane(
                 verticalAlignment = Alignment.Top,
             ) {
                 Text(
-                    text = message.subject,
+                    text = cleanSubject,
                     style = MaterialTheme.typography.headlineSmall,
                     modifier = Modifier.weight(1f),
                 )
@@ -352,12 +365,14 @@ fun FullMailReaderPane(
                         ) {
                             HorizontalDivider()
                             Spacer(Modifier.height(2.dp))
-                            Text("From: ${message.fromAddress}", style = MaterialTheme.typography.bodySmall)
-                            if (message.toAddress.isNotBlank()) {
-                                Text("To: ${message.toAddress}", style = MaterialTheme.typography.bodySmall)
+                            if (cleanFromAddress.isNotBlank()) {
+                                Text("From: $cleanFromAddress", style = MaterialTheme.typography.bodySmall)
                             }
-                            if (message.ccAddress.isNotBlank()) {
-                                Text("Cc: ${message.ccAddress}", style = MaterialTheme.typography.bodySmall)
+                            if (cleanToAddress.isNotBlank()) {
+                                Text("To: $cleanToAddress", style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (cleanCcAddress.isNotBlank()) {
+                                Text("Cc: $cleanCcAddress", style = MaterialTheme.typography.bodySmall)
                             }
                             Text(
                                 text = "Date: $fullTimestamp",
@@ -415,7 +430,7 @@ fun FullMailReaderPane(
                     } else {
                         SelectionContainer {
                             Text(
-                                text = bodyText.ifBlank { message.snippet.ifBlank { "(Empty email body)" } },
+                                text = displayBodyText.ifBlank { "(This email contains no readable plain text — open in Zoho Mail to view rich formatting.)" },
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
@@ -521,8 +536,10 @@ fun FullMailComposerScreen(
     var isSending by remember { mutableStateOf(false) }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
@@ -831,32 +848,14 @@ internal fun MailSenderAvatar(
     }
 }
 
-internal fun senderDisplayName(rawAddress: String): String {
-    val trimmed = rawAddress.trim()
-    if (trimmed.isBlank()) return "Unknown Sender"
-    val beforeAngle = trimmed.substringBefore('<').trim().trim('"')
-    if (beforeAngle.isNotBlank() && '@' !in beforeAngle) return beforeAngle
-    val email = extractRawEmail(trimmed)
-    return email.substringBefore('@').replace('.', ' ').replace('_', ' ')
-        .split(' ')
-        .filter { it.isNotBlank() }
-        .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
-        .ifBlank { email }
-}
+internal fun senderDisplayName(rawAddress: String): String =
+    EmailContentSanitizer.senderDisplayName(rawAddress)
 
-internal fun extractRawEmail(rawAddress: String): String {
-    val t = rawAddress.trim()
-    return if ('<' in t && '>' in t) t.substringAfter('<').substringBefore('>').trim() else t
-}
+internal fun extractRawEmail(rawAddress: String): String =
+    EmailContentSanitizer.extractRawEmail(rawAddress)
 
-internal fun senderInitials(rawAddress: String): String {
-    val words = senderDisplayName(rawAddress).split(' ').filter { it.isNotBlank() }
-    return when {
-        words.size >= 2 -> "${words[0].first()}${words[1].first()}".uppercase()
-        words.size == 1 -> words[0].take(2).uppercase()
-        else -> "?"
-    }
-}
+internal fun senderInitials(rawAddress: String): String =
+    EmailContentSanitizer.senderInitials(rawAddress)
 
 private val AVATAR_PALETTE = listOf(
     Color(0xFF4F46E5),
