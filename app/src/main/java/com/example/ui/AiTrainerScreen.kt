@@ -638,16 +638,14 @@ private fun TrainerChatTab(
                 }
                 IconButton(
                     onClick = {
-                        filePicker.launch(
-                            arrayOf("application/json", "text/*", "application/pdf", "text/csv", "*/*")
-                        )
+                        filePicker.launch(arrayOf("*/*"))
                     },
                     enabled = !isAiBusy,
                     modifier = Modifier.testTag("trainer_attach_file_button"),
                 ) {
                     Icon(
                         imageVector = Icons.Default.AttachFile,
-                        contentDescription = "Attach Apify JSON, CSV, TXT, or PDF file",
+                        contentDescription = "Attach PDF, TXT, DOCX, JSON, or CSV file",
                         tint = MaterialTheme.colorScheme.primary,
                     )
                 }

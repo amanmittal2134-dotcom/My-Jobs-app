@@ -419,7 +419,16 @@ internal fun TrainerResumeAndKnowledgeTab(
                     }
 
                     Button(
-                        onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                        onClick = {
+                            pdfPickerLauncher.launch(
+                                arrayOf(
+                                    "application/pdf",
+                                    "text/plain",
+                                    "text/markdown",
+                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                )
+                            )
+                        },
                         enabled = !isAiBusy,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -437,7 +446,7 @@ internal fun TrainerResumeAndKnowledgeTab(
                         } else {
                             Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("Upload PDF Resume")
+                            Text("Upload Resume (PDF / TXT / DOCX)")
                         }
                     }
 

@@ -147,12 +147,14 @@ fun OverviewScreen(
     onJumpToMail: () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
-    val readyCount = leads.count { it.statusEnum == LeadStatus.READY }
-    val repliesCount = leads.count { it.statusEnum == LeadStatus.REPLIED }
-    val careerPagesCount = leads.count { it.statusEnum == LeadStatus.CAREER_PAGE }
+    val readyCount = remember(leads) { leads.count { it.statusEnum == LeadStatus.READY } }
+    val repliesCount = remember(leads) { leads.count { it.statusEnum == LeadStatus.REPLIED } }
+    val careerPagesCount = remember(leads) { leads.count { it.statusEnum == LeadStatus.CAREER_PAGE } }
     val goalProgress = (sentToday.toFloat() / preferences.dailyGoal.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
     val verticalGap = if (preferences.compactDensity) (tokens.sectionSpacing - 2.dp).coerceAtLeast(14.dp) else (tokens.sectionSpacing + 4.dp)
-    val firstName = preferences.senderFullName.trim().substringBefore(" ").ifBlank { "there" }
+    val firstName = remember(preferences.senderFullName) {
+        preferences.senderFullName.trim().substringBefore(" ").ifBlank { "there" }
+    }
 
     val hasAtmosphericBackdrop = tokens.isLiquidGlass || LocalGlassSpec.current.enabled || LocalGradientSpec.current.showsBackdrop
     LazyColumn(
@@ -1064,6 +1066,97 @@ private fun CreditStatCell(modifier: Modifier, label: String, value: String) {
 }
 
 @Composable
+private fun LiveStatusPulseDot(
+    pulsing: Boolean,
+    color: Color,
+) {
+    Box(
+        modifier = Modifier.size(14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (pulsing) {
+            val infiniteTransition = rememberInfiniteTransition(label = "zoho_live_dot_pulse")
+            val pulseScaleState = infiniteTransition.animateFloat(
+                initialValue = 1f,
+                targetValue = 1.65f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "pulse_scale",
+            )
+            val pulseAlphaState = infiniteTransition.animateFloat(
+                initialValue = 0.55f,
+                targetValue = 0f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1200),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "pulse_alpha",
+            )
+            // Read animation states inside graphicsLayer only -> 0 recompositions per frame!
+            Box(
+                modifier = Modifier
+                    .size(9.dp)
+                    .graphicsLayer {
+                        val s = pulseScaleState.value
+                        scaleX = s
+                        scaleY = s
+                        alpha = pulseAlphaState.value
+                    }
+                    .clip(CircleShape)
+                    .background(color)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+    }
+}
+
+@Composable
+private fun SyncAgeCaption(
+    accountEmail: String,
+    connected: Boolean,
+    isSyncing: Boolean,
+    lastSyncedAtMs: Long,
+) {
+    var nowMs by remember(lastSyncedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lastSyncedAtMs, connected) {
+        if (!connected || lastSyncedAtMs == 0L) return@LaunchedEffect
+        while (true) {
+            delay(10_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    val syncAgeLabel = remember(lastSyncedAtMs, nowMs, connected, isSyncing) {
+        when {
+            !connected -> "Zoho Mail not connected"
+            isSyncing && lastSyncedAtMs == 0L -> "Connecting to Zoho Mail..."
+            lastSyncedAtMs == 0L -> "Waiting for first sync"
+            else -> {
+                val diffSec = ((nowMs - lastSyncedAtMs) / 1000L).coerceAtLeast(0L)
+                when {
+                    diffSec < 15L -> "Synced just now"
+                    diffSec < 60L -> "Synced ${diffSec}s ago"
+                    else -> "Synced ${diffSec / 60L}m ago"
+                }
+            }
+        }
+    }
+    Text(
+        text = if (accountEmail.isNotBlank()) "$accountEmail · $syncAgeLabel" else syncAgeLabel,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
 private fun ZohoRecruiterInboxWidget(
     liveStatus: ZohoInboxLiveStatus,
     onSyncNow: () -> Unit,
@@ -1074,36 +1167,6 @@ private fun ZohoRecruiterInboxWidget(
 ) {
     val tokens = LocalDesignTokens.current
     val unreadRecruiterCount = liveStatus.unreadRecruiterReplies.size
-
-    // Periodic UI clock tick to render accurate relative sync age ("Synced 15s ago")
-    var nowMs by remember(liveStatus.lastSyncedAtMs) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(liveStatus.lastSyncedAtMs, liveStatus.connected) {
-        if (!liveStatus.connected) return@LaunchedEffect
-        while (true) {
-            delay(5_000L)
-            nowMs = System.currentTimeMillis()
-        }
-    }
-
-    val infiniteTransition = rememberInfiniteTransition(label = "zoho_live_dot_pulse")
-    val pulseScale = infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.65f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "pulse_scale",
-    ).value
-    val pulseAlpha = infiniteTransition.animateFloat(
-        initialValue = 0.55f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "pulse_alpha",
-    ).value
 
     val statusColor = when {
         !liveStatus.connected -> SemanticWarning
@@ -1118,57 +1181,21 @@ private fun ZohoRecruiterInboxWidget(
         else -> "LIVE"
     }
 
-    val syncAgeLabel = remember(liveStatus.lastSyncedAtMs, nowMs, liveStatus.connected, liveStatus.isSyncing) {
-        when {
-            !liveStatus.connected -> "Zoho Mail not connected"
-            liveStatus.isSyncing && liveStatus.lastSyncedAtMs == 0L -> "Connecting to Zoho Mail..."
-            liveStatus.lastSyncedAtMs == 0L -> "Waiting for first sync"
-            else -> {
-                val diffSec = ((nowMs - liveStatus.lastSyncedAtMs) / 1000L).coerceAtLeast(0L)
-                when {
-                    diffSec < 10L -> "Synced just now"
-                    diffSec < 60L -> "Synced ${diffSec}s ago"
-                    else -> "Synced ${diffSec / 60L}m ago"
-                }
-            }
-        }
-    }
-
     RelayCard(
         highlighted = unreadRecruiterCount > 0,
         verticalSpacing = 12.dp,
         modifier = Modifier.testTag("zoho_live_inbox_widget"),
     ) {
-        // Header Row: Live Pulsing Dot + Title + Auto-Poll & Refresh Actions
+        // Header Row: Isolated Live Pulsing Dot + Title + Auto-Poll & Refresh Actions
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(
-                modifier = Modifier.size(14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (liveStatus.connected && liveStatus.autoPollingEnabled) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .graphicsLayer {
-                                scaleX = pulseScale
-                                scaleY = pulseScale
-                                alpha = pulseAlpha
-                            }
-                            .clip(CircleShape)
-                            .background(statusColor)
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(statusColor)
-                )
-            }
+            LiveStatusPulseDot(
+                pulsing = liveStatus.connected && liveStatus.autoPollingEnabled,
+                color = statusColor,
+            )
 
             Column(modifier = Modifier.weight(1f)) {
                 Row(
@@ -1198,18 +1225,11 @@ private fun ZohoRecruiterInboxWidget(
                         )
                     }
                 }
-                Text(
-                    text = buildString {
-                        if (liveStatus.accountEmail.isNotBlank()) {
-                            append(liveStatus.accountEmail)
-                            append(" · ")
-                        }
-                        append(syncAgeLabel)
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                SyncAgeCaption(
+                    accountEmail = liveStatus.accountEmail,
+                    connected = liveStatus.connected,
+                    isSyncing = liveStatus.isSyncing,
+                    lastSyncedAtMs = liveStatus.lastSyncedAtMs,
                 )
             }
 
@@ -1360,11 +1380,12 @@ private fun ZohoRecruiterInboxWidget(
             }
 
             if (liveStatus.unreadRecruiterReplies.isNotEmpty()) {
+                val replyReferenceMs = remember(liveStatus.lastSyncedAtMs) { System.currentTimeMillis() }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     liveStatus.unreadRecruiterReplies.take(3).forEach { reply ->
                         RecruiterReplyStatusRow(
                             reply = reply,
-                            nowMs = nowMs,
+                            nowMs = replyReferenceMs,
                             onClick = { onOpenRecruiterMessage(reply.messageId) },
                         )
                     }

@@ -18,6 +18,12 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+data class AiBinaryAttachment(
+    val fileName: String,
+    val mimeType: String,
+    val base64Data: String,
+)
+
 /**
  * Multi-provider HTTPS AI client supporting Google Gemini REST API, Groq, OpenRouter,
  * Cerebras, SambaNova, Mistral, GitHub Models, Hugging Face, NVIDIA NIM,
@@ -27,8 +33,8 @@ class MultiAiClient {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
@@ -55,6 +61,7 @@ class MultiAiClient {
         userPrompt: String,
         expectJson: Boolean = false,
         maxTokens: Int = 2048,
+        attachments: List<AiBinaryAttachment> = emptyList(),
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             val apiKey = NetworkSecurityValidator.sanitizeHeaderOrProtocolValue(profile.apiKey)
@@ -84,6 +91,7 @@ class MultiAiClient {
                     userPrompt = userPrompt,
                     expectJson = expectJson,
                     maxTokens = maxTokens,
+                    attachments = attachments,
                 )
                 AiProviderType.ANTHROPIC -> callAnthropic(
                     profile = profile,
@@ -92,6 +100,7 @@ class MultiAiClient {
                     systemPrompt = mergedSystem,
                     userPrompt = userPrompt,
                     maxTokens = maxTokens,
+                    attachments = attachments,
                 )
                 AiProviderType.OPENAI,
                 AiProviderType.GROQ,
@@ -111,11 +120,13 @@ class MultiAiClient {
                     userPrompt = userPrompt,
                     expectJson = expectJson,
                     maxTokens = maxTokens,
+                    attachments = attachments,
                 )
             }
-            val cleaned = if (expectJson) stripCodeFences(raw) else raw.trim()
+            val sanitized = sanitizeModelReplyText(raw)
+            val cleaned = if (expectJson) stripCodeFences(sanitized) else sanitized
             if (cleaned.isBlank()) {
-                Result.failure(IllegalStateException("${profile.label} (${normalizedModel}) returned an empty response."))
+                Result.failure(IllegalStateException("${profile.label} (${normalizedModel}) returned an empty response. Try another model or retry."))
             } else {
                 Result.success(cleaned)
             }
@@ -223,16 +234,38 @@ class MultiAiClient {
         userPrompt: String,
         expectJson: Boolean,
         maxTokens: Int,
+        attachments: List<AiBinaryAttachment> = emptyList(),
     ): String {
         val base = profile.effectiveBaseUrl.trimEnd('/')
         val model = NetworkSecurityValidator.validateModelIdentifier(normalizedModel).getOrThrow()
         val url = "$base/models/$model:generateContent"
 
-        fun executeRequest(useSystemField: Boolean, useJsonMime: Boolean): Pair<Int, String> {
+        fun executeRequest(
+            useSystemField: Boolean,
+            useJsonMime: Boolean,
+            includeAttachments: Boolean,
+        ): Pair<Int, String> {
             val combinedUser = if (!useSystemField && systemPrompt.isNotBlank()) {
                 "$systemPrompt\n\n$userPrompt"
             } else {
                 userPrompt
+            }
+            val userParts = JSONArray().apply {
+                put(JSONObject().put("text", combinedUser))
+                if (includeAttachments) {
+                    attachments.forEach { att ->
+                        if (att.base64Data.isNotBlank()) {
+                            put(
+                                JSONObject().put(
+                                    "inlineData",
+                                    JSONObject()
+                                        .put("mimeType", att.mimeType)
+                                        .put("data", att.base64Data)
+                                )
+                            )
+                        }
+                    }
+                }
             }
             val bodyJson = JSONObject().apply {
                 if (useSystemField && systemPrompt.isNotBlank()) {
@@ -246,7 +279,7 @@ class MultiAiClient {
                     JSONArray().put(
                         JSONObject()
                             .put("role", "user")
-                            .put("parts", JSONArray().put(JSONObject().put("text", combinedUser)))
+                            .put("parts", userParts)
                     )
                 )
                 put(
@@ -274,11 +307,25 @@ class MultiAiClient {
         var (code, rawBody) = executeRequest(
             useSystemField = !isGemmaModel,
             useJsonMime = expectJson && !isGemmaModel,
+            includeAttachments = attachments.isNotEmpty(),
         )
         if (code == 400 && (!isGemmaModel && (expectJson || systemPrompt.isNotBlank()))) {
-            val retry = executeRequest(useSystemField = false, useJsonMime = false)
+            val retry = executeRequest(
+                useSystemField = false,
+                useJsonMime = false,
+                includeAttachments = attachments.isNotEmpty(),
+            )
             code = retry.first
             rawBody = retry.second
+        }
+        if (code == 400 && attachments.isNotEmpty() && isGemmaModel) {
+            val retryTextOnly = executeRequest(
+                useSystemField = false,
+                useJsonMime = false,
+                includeAttachments = false,
+            )
+            code = retryTextOnly.first
+            rawBody = retryTextOnly.second
         }
         if (code !in 200..299) {
             throw IllegalStateException("Gemini API ($model) HTTP $code: ${extractApiError(rawBody)}")
@@ -292,7 +339,10 @@ class MultiAiClient {
             val part = parts.optJSONObject(i) ?: continue
             // Skip internal thought summaries if Gemini returns thought=true parts
             if (part.optBoolean("thought", false)) continue
-            sb.append(part.optString("text"))
+            if (!part.isNull("text")) {
+                val t = part.optString("text", "")
+                if (t.isNotEmpty()) sb.append(t)
+            }
         }
         return sb.toString()
     }
@@ -304,8 +354,47 @@ class MultiAiClient {
         systemPrompt: String,
         userPrompt: String,
         maxTokens: Int,
+        attachments: List<AiBinaryAttachment> = emptyList(),
     ): String {
         val url = profile.effectiveBaseUrl.trim()
+        val messageContent: Any = if (attachments.isEmpty()) {
+            userPrompt
+        } else {
+            JSONArray().apply {
+                attachments.forEach { att ->
+                    if (att.base64Data.isBlank()) return@forEach
+                    when {
+                        att.mimeType.equals("application/pdf", ignoreCase = true) -> {
+                            put(
+                                JSONObject()
+                                    .put("type", "document")
+                                    .put(
+                                        "source",
+                                        JSONObject()
+                                            .put("type", "base64")
+                                            .put("media_type", "application/pdf")
+                                            .put("data", att.base64Data)
+                                    )
+                            )
+                        }
+                        att.mimeType.startsWith("image/", ignoreCase = true) -> {
+                            put(
+                                JSONObject()
+                                    .put("type", "image")
+                                    .put(
+                                        "source",
+                                        JSONObject()
+                                            .put("type", "base64")
+                                            .put("media_type", att.mimeType)
+                                            .put("data", att.base64Data)
+                                    )
+                            )
+                        }
+                    }
+                }
+                put(JSONObject().put("type", "text").put("text", userPrompt))
+            }
+        }
         val bodyJson = JSONObject().apply {
             put("model", normalizedModel)
             put("max_tokens", maxTokens)
@@ -315,7 +404,7 @@ class MultiAiClient {
                 JSONArray().put(
                     JSONObject()
                         .put("role", "user")
-                        .put("content", userPrompt)
+                        .put("content", messageContent)
                 )
             )
         }
@@ -337,9 +426,9 @@ class MultiAiClient {
             val content = root.optJSONArray("content") ?: return ""
             val sb = StringBuilder()
             for (i in 0 until content.length()) {
-                val block = content.optJSONObject(i)
-                if (block?.optString("type") == "text") {
-                    sb.append(block.optString("text"))
+                val block = content.optJSONObject(i) ?: continue
+                if (block.optString("type") == "text" && !block.isNull("text")) {
+                    sb.append(block.optString("text", ""))
                 }
             }
             return sb.toString()
@@ -354,15 +443,39 @@ class MultiAiClient {
         userPrompt: String,
         expectJson: Boolean,
         maxTokens: Int,
+        attachments: List<AiBinaryAttachment> = emptyList(),
     ): String {
         val url = profile.effectiveBaseUrl.trim()
+        val imageAttachments = attachments.filter {
+            it.mimeType.startsWith("image/", ignoreCase = true) && it.base64Data.isNotBlank()
+        }
 
-        fun executeOpenAiRequest(includeResponseFormat: Boolean): Pair<Int, String> {
+        fun executeOpenAiRequest(
+            includeResponseFormat: Boolean,
+            includeImages: Boolean,
+        ): Pair<Int, String> {
+            val userContent: Any = if (includeImages && imageAttachments.isNotEmpty()) {
+                JSONArray().apply {
+                    put(JSONObject().put("type", "text").put("text", userPrompt))
+                    imageAttachments.forEach { img ->
+                        put(
+                            JSONObject()
+                                .put("type", "image_url")
+                                .put(
+                                    "image_url",
+                                    JSONObject().put("url", "data:${img.mimeType};base64,${img.base64Data}")
+                                )
+                        )
+                    }
+                }
+            } else {
+                userPrompt
+            }
             val messages = JSONArray().apply {
                 if (systemPrompt.isNotBlank()) {
                     put(JSONObject().put("role", "system").put("content", systemPrompt))
                 }
-                put(JSONObject().put("role", "user").put("content", userPrompt))
+                put(JSONObject().put("role", "user").put("content", userContent))
             }
             val bodyJson = JSONObject().apply {
                 put("model", normalizedModel)
@@ -398,11 +511,26 @@ class MultiAiClient {
             AiProviderType.CEREBRAS,
         )
         val initialJsonFlag = expectJson && supportsStrictJsonMode
-        var (code, rawBody) = executeOpenAiRequest(includeResponseFormat = initialJsonFlag)
+        var (code, rawBody) = executeOpenAiRequest(
+            includeResponseFormat = initialJsonFlag,
+            includeImages = imageAttachments.isNotEmpty(),
+        )
         if (code == 400 && initialJsonFlag) {
-            val retry = executeOpenAiRequest(includeResponseFormat = false)
+            val retry = executeOpenAiRequest(
+                includeResponseFormat = false,
+                includeImages = imageAttachments.isNotEmpty(),
+            )
             code = retry.first
             rawBody = retry.second
+        }
+        // If a text-only OpenRouter/Groq/Cerebras model rejects image_url parts with HTTP 400/422, retry text-only.
+        if ((code == 400 || code == 422) && imageAttachments.isNotEmpty()) {
+            val retryNoImg = executeOpenAiRequest(
+                includeResponseFormat = false,
+                includeImages = false,
+            )
+            code = retryNoImg.first
+            rawBody = retryNoImg.second
         }
         if (code !in 200..299) {
             throw IllegalStateException("${profile.typeEnum.label} ($normalizedModel) HTTP $code: ${extractApiError(rawBody)}")
@@ -410,9 +538,39 @@ class MultiAiClient {
         val root = JSONObject(rawBody)
         val choices = root.optJSONArray("choices") ?: return ""
         val first = choices.optJSONObject(0) ?: return ""
-        val messageObj = first.optJSONObject("message") ?: return ""
-        val content = messageObj.optString("content").trim()
-        return content.ifBlank { messageObj.optString("reasoning_content").trim() }
+        val messageObj = first.optJSONObject("message")
+        val extracted = if (messageObj != null) extractOpenAiChoiceText(messageObj) else ""
+        return extracted.ifBlank { extractOpenAiReplyFromPayload(rawBody) }
+    }
+
+    private fun extractOpenAiChoiceText(messageObj: JSONObject): String {
+        val contentText = if (messageObj.isNull("content")) {
+            ""
+        } else {
+            when (val content = messageObj.opt("content")) {
+                is String -> sanitizeModelReplyText(content)
+                is JSONArray -> buildString {
+                    for (i in 0 until content.length()) {
+                        val part = content.optJSONObject(i) ?: continue
+                        val partText = if (!part.isNull("text")) sanitizeModelReplyText(part.optString("text", "")) else ""
+                        if (partText.isNotBlank()) {
+                            if (isNotEmpty()) append('\n')
+                            append(partText)
+                        }
+                    }
+                }.trim()
+                else -> sanitizeModelReplyText(content?.toString())
+            }
+        }
+        if (contentText.isNotBlank()) return contentText
+
+        for (fallbackKey in listOf("reasoning_content", "reasoning", "text", "refusal")) {
+            if (!messageObj.isNull(fallbackKey)) {
+                val candidate = sanitizeModelReplyText(messageObj.optString(fallbackKey, ""))
+                if (candidate.isNotBlank()) return candidate
+            }
+        }
+        return ""
     }
 
     private fun extractApiError(rawBody: String): String {
@@ -444,6 +602,42 @@ class MultiAiClient {
 
     companion object {
         private const val TAG = "MultiAiClient"
+
+        /**
+         * Strips literal `"null"` strings (commonly produced when Android JSONObject.optString
+         * reads a JSON `null` value) and trims whitespace.
+         */
+        fun sanitizeModelReplyText(raw: String?): String {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed.equals("null", ignoreCase = true)) "" else trimmed
+        }
+
+        /**
+         * Pure JVM extractor for OpenAI-compatible / OpenRouter chat completion JSON payloads.
+         * Safely handles `"content": null` (e.g. reasoning models like Nemotron/DeepSeek-R1),
+         * array-typed content parts, and `reasoning_content` / `reasoning` fallbacks.
+         */
+        fun extractOpenAiReplyFromPayload(rawBody: String): String {
+            val root = SimpleJson.parseObject(rawBody) ?: return ""
+            val choices = root.array("choices") ?: return ""
+            val first = choices.firstOrNull() as? Map<*, *> ?: return ""
+            val msg = first.obj("message") ?: first
+            val contentVal = msg["content"]
+            val primary = when (contentVal) {
+                is String -> sanitizeModelReplyText(contentVal)
+                is List<*> -> contentVal.mapNotNull { item ->
+                    val part = item as? Map<*, *> ?: return@mapNotNull null
+                    sanitizeModelReplyText(part.str("text")).takeIf { it.isNotBlank() }
+                }.joinToString("\n")
+                else -> ""
+            }
+            if (primary.isNotBlank()) return primary
+            for (key in listOf("reasoning_content", "reasoning", "text", "refusal")) {
+                val candidate = sanitizeModelReplyText(msg.str(key))
+                if (candidate.isNotBlank()) return candidate
+            }
+            return ""
+        }
 
         private val NON_CHAT_MODEL_KEYWORDS = listOf(
             "embed", "embedding", "whisper", "tts", "speech", "audio",

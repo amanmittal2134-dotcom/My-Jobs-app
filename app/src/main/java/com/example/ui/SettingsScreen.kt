@@ -217,7 +217,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onBackground,
                     )
                     Text(
-                        text = "AI Engines · API Keys · Appearance",
+                        text = "v${com.example.BuildConfig.VERSION_NAME} · AI Engines · API Keys",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -359,7 +359,16 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Button(
-                            onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                            onClick = {
+                                pdfPickerLauncher.launch(
+                                    arrayOf(
+                                        "application/pdf",
+                                        "text/plain",
+                                        "text/markdown",
+                                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                    )
+                                )
+                            },
                             enabled = !isAiBusy,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -368,11 +377,11 @@ fun SettingsScreen(
                             if (isAiBusy) {
                                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
                                 Spacer(Modifier.width(8.dp))
-                                Text("Analyzing PDF...")
+                                Text("Analyzing Resume...")
                             } else {
                                 Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text("Upload PDF Resume")
+                                Text("Upload Resume (PDF / TXT / DOCX)")
                             }
                         }
 

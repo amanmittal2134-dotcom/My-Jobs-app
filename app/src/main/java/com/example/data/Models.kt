@@ -327,6 +327,8 @@ data class TrainerAttachment(
     val bitmap: Bitmap? = null,
     val extractedText: String = "",
     val sizeBytes: Long = 0L,
+    val rawBytes: ByteArray? = null,
+    val pdfPreviewBitmaps: List<Bitmap> = emptyList(),
 )
 
 data class AiTrainerMessage(

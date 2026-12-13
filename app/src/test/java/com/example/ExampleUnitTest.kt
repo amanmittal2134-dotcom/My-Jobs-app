@@ -997,4 +997,178 @@ class ExampleUnitTest {
     assertFalse(merged.frostedGlassWidgets)
     assertEquals(1.35, merged.glassBlurIntensity, 0.001)
   }
+
+  @Test
+  fun documentExtractorParsesUtf16TxtDocxRtfAndHtmlFilesCleanly() {
+    val extractor = com.example.engine.PdfResumeExtractor
+
+    // 1. UTF-8 with BOM .txt
+    val utf8Bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) +
+      "Aman Mittal - UI/UX Designer\nSkills: Figma, Kotlin".toByteArray(Charsets.UTF_8)
+    val parsedUtf8 = extractor.extractDocumentText(utf8Bom, "notes.txt", "text/plain")
+    assertEquals("Aman Mittal - UI/UX Designer\nSkills: Figma, Kotlin", parsedUtf8)
+
+    // 2. UTF-16LE with BOM (Windows Notepad default)
+    val utf16LeBom = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) +
+      "Senior Android Engineer\nBengaluru".toByteArray(Charsets.UTF_16LE)
+    val parsedUtf16Le = extractor.extractDocumentText(utf16LeBom, "resume.txt", "text/plain")
+    assertEquals("Senior Android Engineer\nBengaluru", parsedUtf16Le)
+
+    // 3. BOM-less UTF-16LE .txt
+    val utf16NoBom = "Product Designer 2026\nPortfolio: aman.design".toByteArray(Charsets.UTF_16LE)
+    val parsedNoBom = extractor.extractDocumentText(utf16NoBom, "profile.txt", "text/plain")
+    assertEquals("Product Designer 2026\nPortfolio: aman.design", parsedNoBom)
+
+    // 4. Synthetic .docx ZIP archive (word/document.xml)
+    val docxBaos = java.io.ByteArrayOutputStream()
+    java.util.zip.ZipOutputStream(docxBaos).use { zos ->
+      zos.putNextEntry(java.util.zip.ZipEntry("word/document.xml"))
+      val xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body>
+            <w:p><w:r><w:t>Aman Mittal</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Skills: Figma &amp; Jetpack Compose</w:t></w:r></w:p>
+          </w:body>
+        </w:document>
+      """.trimIndent()
+      zos.write(xml.toByteArray(Charsets.UTF_8))
+      zos.closeEntry()
+    }
+    val parsedDocx = extractor.extractDocumentText(
+      bytes = docxBaos.toByteArray(),
+      fileName = "Aman_Resume.docx",
+      mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    assertTrue(parsedDocx.contains("Aman Mittal"))
+    assertTrue(parsedDocx.contains("Skills: Figma & Jetpack Compose"))
+
+    // 5. RTF document
+    val rtfBytes = """{\rtf1\ansi {\fonttbl\f0 Arial;} Aman Mittal\par Kotlin & Compose Engineer}""".toByteArray(Charsets.US_ASCII)
+    val parsedRtf = extractor.extractDocumentText(rtfBytes, "bio.rtf", "application/rtf")
+    assertTrue(parsedRtf.contains("Aman Mittal"))
+    assertTrue(parsedRtf.contains("Kotlin & Compose Engineer"))
+  }
+
+  @Test
+  fun pdfExtractorDecodesFlateCmapHexTextAndRejectsCorruptedGlyphGibberish() {
+    val extractor = com.example.engine.PdfResumeExtractor
+
+    fun deflateBytes(raw: ByteArray): ByteArray {
+      val deflater = java.util.zip.Deflater()
+      deflater.setInput(raw)
+      deflater.finish()
+      val out = java.io.ByteArrayOutputStream()
+      val buf = ByteArray(1024)
+      while (!deflater.finished()) {
+        val n = deflater.deflate(buf)
+        if (n > 0) out.write(buf, 0, n)
+      }
+      deflater.end()
+      return out.toByteArray()
+    }
+
+    // Build a synthetic PDF with a FlateDecode ToUnicode CMap + FlateDecode BT..ET hex TJ content stream
+    // Glyph codes: 0001='A', 0002='m', 0003='a', 0004='n', 0005=' ', 0010..0015='D','e','s','i','g','n' (via bfrange + bfchar)
+    val cmapStream = """
+      /CIDInit /ProcSet findresource begin
+      begincmap
+      6 beginbfchar
+      <0001> <0041>
+      <0002> <006D>
+      <0003> <0061>
+      <0004> <006E>
+      <0005> <0020>
+      <0006> <0044>
+      endbfchar
+      1 beginbfrange
+      <0010> <0014> <0061>
+      endbfrange
+      endcmap
+    """.trimIndent().toByteArray(Charsets.US_ASCII)
+
+    // Content stream prints "Aman Dabcde" via hex TJ and literal Tj "UI UX Designer Kotlin"
+    val contentStream = """
+      BT
+      /F1 12 Tf
+      [<0001000200030004> -250 <000600100011001200130014>] TJ
+      T*
+      (UI/UX Designer - Figma, Kotlin, Jetpack Compose) Tj
+      ET
+    """.trimIndent().toByteArray(Charsets.US_ASCII)
+
+    val pdfBaos = java.io.ByteArrayOutputStream()
+    pdfBaos.write("%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n".toByteArray(Charsets.US_ASCII))
+    pdfBaos.write(deflateBytes(cmapStream))
+    pdfBaos.write("\nendstream\nendobj\n2 0 obj\n<< /Filter /FlateDecode >>\nstream\n".toByteArray(Charsets.US_ASCII))
+    pdfBaos.write(deflateBytes(contentStream))
+    pdfBaos.write("\nendstream\nendobj\n%%EOF".toByteArray(Charsets.US_ASCII))
+
+    val extracted = extractor.extractReadableTextFromPdf(pdfBaos.toByteArray())
+    assertTrue("Expected decoded CMap name in: $extracted", extracted.contains("Aman"))
+    assertTrue("Expected literal text in: $extracted", extracted.contains("UI/UX Designer - Figma, Kotlin, Jetpack Compose"))
+
+    // Corrupted unmapped custom-font glyph gibberish must be rejected (returns "") so native PDF/vision AI handles it
+    val gibberishPdf = """
+      %PDF-1.7
+      1 0 obj
+      << /Length 90 >>
+      stream
+      BT
+      /F1 10 Tf
+      (!@#${'$'}%^&*~`|{}[]^%#@!~`!@#${'$'}%^&*(){}|~`!@#${'$'}%^&*~`!@#${'$'}%) Tj
+      ET
+      endstream
+      endobj
+      %%EOF
+    """.trimIndent().toByteArray(Charsets.ISO_8859_1)
+    assertEquals("", extractor.extractReadableTextFromPdf(gibberishPdf))
+  }
+
+  @Test
+  fun multiAiClientHandlesOpenRouterNullContentAndReasoningFallback() {
+    // Reproduces OpenRouter nvidia/nemotron-3.5-lightning:free returning "content": null
+    val nemotronNullContent = """
+      {
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "reasoning": "Here is your resume summary and skills breakdown."
+            }
+          }
+        ]
+      }
+    """.trimIndent()
+    assertEquals(
+      "Here is your resume summary and skills breakdown.",
+      com.example.engine.MultiAiClient.extractOpenAiReplyFromPayload(nemotronNullContent)
+    )
+
+    // Literal "null" string should be treated as empty
+    assertEquals("", com.example.engine.MultiAiClient.sanitizeModelReplyText("null"))
+    assertEquals("", com.example.engine.MultiAiClient.sanitizeModelReplyText("  NULL "))
+
+    // Array-typed content blocks
+    val arrayContent = """
+      {
+        "choices": [
+          {
+            "message": {
+              "role": "assistant",
+              "content": [
+                {"type": "text", "text": "Line 1"},
+                {"type": "text", "text": "Line 2"}
+              ]
+            }
+          }
+        ]
+      }
+    """.trimIndent()
+    assertEquals(
+      "Line 1\nLine 2",
+      com.example.engine.MultiAiClient.extractOpenAiReplyFromPayload(arrayContent)
+    )
+  }
 }

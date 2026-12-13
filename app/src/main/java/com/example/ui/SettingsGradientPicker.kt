@@ -39,6 +39,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -404,7 +405,13 @@ private fun CustomGradientEditor(
     val stopsList = if (useTriple) listOf(stop1, stop2, stop3) else listOf(stop1, stop2)
     val safeIndex = activeStopIndex.coerceIn(0, stopsList.lastIndex)
     val selectedColor = stopsList[safeIndex]
-    val (hue, sat, light) = remember(selectedColor) { composeColorToHsl(selectedColor) }
+    val (baseHue, baseSat, baseLight) = remember(selectedColor) { composeColorToHsl(selectedColor) }
+    var draftHue by remember(safeIndex, selectedColor) { mutableFloatStateOf(baseHue) }
+    var draftSat by remember(safeIndex, selectedColor) { mutableFloatStateOf(baseSat) }
+    var draftLight by remember(safeIndex, selectedColor) { mutableFloatStateOf(baseLight) }
+    val previewColor = remember(draftHue, draftSat, draftLight) {
+        hslToComposeColor(draftHue, draftSat, draftLight)
+    }
 
     var hexDraft by remember(safeIndex, selectedColor) {
         mutableStateOf(colorToHexString(selectedColor))
@@ -542,16 +549,37 @@ private fun CustomGradientEditor(
                 }
             }
 
-            // HSL Fine-Tuning Sliders
+            // HSL Fine-Tuning Sliders (smooth local drag, commit on release to avoid per-pixel full-theme recomposition)
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Hue (${hue.roundToInt()}°)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Hue (${draftHue.roundToInt()}°)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(previewColor)
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape),
+                    )
+                }
                 Slider(
-                    value = hue,
-                    onValueChange = { newHue -> updateStopColor(safeIndex, hslToComposeColor(newHue, sat.coerceAtLeast(0.35f), light.coerceIn(0.25f, 0.72f))) },
+                    value = draftHue,
+                    onValueChange = { newHue ->
+                        draftHue = newHue
+                        draftSat = draftSat.coerceAtLeast(0.35f)
+                        draftLight = draftLight.coerceIn(0.25f, 0.72f)
+                        hexDraft = colorToHexString(hslToComposeColor(draftHue, draftSat, draftLight))
+                    },
+                    onValueChangeFinished = {
+                        updateStopColor(safeIndex, hslToComposeColor(draftHue, draftSat, draftLight))
+                    },
                     valueRange = 0f..360f,
                     modifier = Modifier.testTag("custom_gradient_hue_slider"),
                 )
@@ -561,25 +589,37 @@ private fun CustomGradientEditor(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Saturation (${(sat * 100).roundToInt()}%)",
+                            text = "Saturation (${(draftSat * 100).roundToInt()}%)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Slider(
-                            value = sat,
-                            onValueChange = { newSat -> updateStopColor(safeIndex, hslToComposeColor(hue, newSat, light)) },
+                            value = draftSat,
+                            onValueChange = { newSat ->
+                                draftSat = newSat
+                                hexDraft = colorToHexString(hslToComposeColor(draftHue, draftSat, draftLight))
+                            },
+                            onValueChangeFinished = {
+                                updateStopColor(safeIndex, hslToComposeColor(draftHue, draftSat, draftLight))
+                            },
                             valueRange = 0f..1f,
                         )
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Lightness (${(light * 100).roundToInt()}%)",
+                            text = "Lightness (${(draftLight * 100).roundToInt()}%)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Slider(
-                            value = light,
-                            onValueChange = { newLight -> updateStopColor(safeIndex, hslToComposeColor(hue, sat, newLight)) },
+                            value = draftLight,
+                            onValueChange = { newLight ->
+                                draftLight = newLight
+                                hexDraft = colorToHexString(hslToComposeColor(draftHue, draftSat, draftLight))
+                            },
+                            onValueChangeFinished = {
+                                updateStopColor(safeIndex, hslToComposeColor(draftHue, draftSat, draftLight))
+                            },
                             valueRange = 0.15f..0.85f,
                         )
                     }

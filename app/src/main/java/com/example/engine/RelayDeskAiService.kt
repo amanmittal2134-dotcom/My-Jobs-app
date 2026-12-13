@@ -1,5 +1,7 @@
 package com.example.engine
 
+import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.data.AiModelInfo
 import com.example.data.AiProviderProfile
@@ -49,6 +51,7 @@ data class ExtractedResumeProfile(
     val candidateName: String,
     val summary: String,
     val skills: List<String>,
+    val fullExtractedText: String = "",
 )
 
 data class TailoredEmailDraft(
@@ -139,6 +142,7 @@ class RelayDeskAiService(
                 items = Schema.string(),
                 description = "Top 8 to 20 technical, design, or domain skills found in the resume"
             ),
+            "fullExtractedText" to Schema.string(description = "Clean plain-text transcript of the candidate's resume (headline, experience, projects, education, skills) if extracted from attached PDF or page images"),
         )
     )
 
@@ -455,14 +459,49 @@ class RelayDeskAiService(
         fileName: String,
         rawText: String,
         selectedProvider: AiProviderProfile? = null,
+        rawPdfBytes: ByteArray? = null,
+        pdfPageBitmaps: List<Bitmap> = emptyList(),
     ): Result<ExtractedResumeProfile> {
         return try {
+            val needsBinaryRead = rawText.trim().length < 120
+            val binaryAttachments = buildList {
+                if (needsBinaryRead && selectedProvider != null && selectedProvider.enabled && selectedProvider.apiKey.isNotBlank()) {
+                    if (selectedProvider.typeEnum in NATIVE_PDF_PROVIDERS &&
+                        rawPdfBytes != null &&
+                        rawPdfBytes.size <= MAX_INLINE_PDF_BYTES
+                    ) {
+                        add(
+                            AiBinaryAttachment(
+                                fileName = fileName,
+                                mimeType = "application/pdf",
+                                base64Data = Base64.encodeToString(rawPdfBytes, Base64.NO_WRAP),
+                            )
+                        )
+                    } else if (pdfPageBitmaps.isNotEmpty()) {
+                        pdfPageBitmaps.take(3).forEachIndexed { idx, bmp ->
+                            add(
+                                AiBinaryAttachment(
+                                    fileName = "${fileName}_page_${idx + 1}.jpg",
+                                    mimeType = "image/jpeg",
+                                    base64Data = PdfResumeExtractor.bitmapToJpegBase64(bmp, quality = 82),
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+            val bodySection = if (rawText.trim().isNotBlank()) {
+                "Resume text:\n${rawText.take(12_000)}"
+            } else {
+                "The resume PDF/pages are attached directly to this request. Read every section directly from the attached document/images and transcribe key details cleanly into fullExtractedText."
+            }
+
             val prompt = """
-                Extract the candidate's full name, a concise 2-sentence professional summary, and up to 20 concrete skills from this resume.
-                Return strict JSON: {"candidateName": "...", "summary": "...", "skills": ["..."]}
+                Extract the candidate's full name, a concise 2-sentence professional summary, up to 20 concrete skills, and a clean plain-text transcript of the resume (education, experience, projects, contact/links, skills).
+                Return strict JSON: {"candidateName": "...", "summary": "...", "skills": ["..."], "fullExtractedText": "..."}
                 File name: $fileName
-                Resume content:
-                ${rawText.take(12_000)}
+                $bodySection
             """.trimIndent()
 
             val (jsonStr, _) = executeStructuredWithRouter(
@@ -471,18 +510,24 @@ class RelayDeskAiService(
                 prompt = prompt,
                 primary = primaryResumeModel,
                 fallback = fallbackResumeModel,
+                attachments = binaryAttachments,
+                firebaseBitmaps = if (needsBinaryRead) pdfPageBitmaps.take(3) else emptyList(),
             )
             val obj = JSONObject(jsonStr)
             val skillsArr = obj.optJSONArray("skills")
             val skills = if (skillsArr != null) {
-                (0 until skillsArr.length()).mapNotNull { skillsArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                (0 until skillsArr.length()).mapNotNull {
+                    val item = MultiAiClient.sanitizeModelReplyText(skillsArr.optString(it))
+                    item.takeIf { s -> s.isNotBlank() }
+                }
             } else emptyList()
 
             Result.success(
                 ExtractedResumeProfile(
-                    candidateName = obj.optString("candidateName").ifBlank { fileName.substringBeforeLast('.') },
-                    summary = obj.optString("summary"),
+                    candidateName = obj.optSafeString("candidateName").ifBlank { fileName.substringBeforeLast('.') },
+                    summary = obj.optSafeString("summary"),
                     skills = skills.distinct().take(25),
+                    fullExtractedText = obj.optSafeString("fullExtractedText").take(18_000),
                 )
             )
         } catch (e: TimeoutCancellationException) {
@@ -817,11 +862,85 @@ class RelayDeskAiService(
         prefs: WorkspacePreferences,
         selectedProvider: AiProviderProfile? = null,
         attachments: List<TrainerAttachment> = emptyList(),
+        activeResumePdfBytes: ByteArray? = null,
     ): Result<TrainingChatResult> {
         if (userMessage.isBlank() && attachments.isEmpty()) {
             return Result.failure(IllegalArgumentException("Type an instruction or attach an image/file to train your AI."))
         }
         return try {
+            val useExternalProvider = selectedProvider != null &&
+                selectedProvider.enabled &&
+                selectedProvider.apiKey.isNotBlank()
+            val providerSupportsNativePdf = useExternalProvider &&
+                selectedProvider!!.typeEnum in NATIVE_PDF_PROVIDERS
+
+            // Build native binary attachments (PDFs + images + rendered PDF pages) for the selected provider.
+            val binaryAttachments = mutableListOf<AiBinaryAttachment>()
+            val firebaseVisionBitmaps = mutableListOf<Bitmap>()
+            val nativeAttachedFileNames = mutableListOf<String>()
+            val renderedPdfPageNames = mutableListOf<String>()
+
+            attachments.forEach { att ->
+                when {
+                    att.isImage && att.bitmap != null -> {
+                        firebaseVisionBitmaps += att.bitmap
+                        if (useExternalProvider) {
+                            binaryAttachments += AiBinaryAttachment(
+                                fileName = att.displayName,
+                                mimeType = "image/jpeg",
+                                base64Data = PdfResumeExtractor.bitmapToJpegBase64(att.bitmap, quality = 82),
+                            )
+                        }
+                    }
+                    !att.isImage && att.rawBytes != null -> {
+                        val isPdfFile = att.mimeType.contains("pdf", ignoreCase = true) ||
+                            att.displayName.endsWith(".pdf", ignoreCase = true)
+                        if (isPdfFile) {
+                            if (providerSupportsNativePdf && att.rawBytes.size <= MAX_INLINE_PDF_BYTES) {
+                                binaryAttachments += AiBinaryAttachment(
+                                    fileName = att.displayName,
+                                    mimeType = "application/pdf",
+                                    base64Data = Base64.encodeToString(att.rawBytes, Base64.NO_WRAP),
+                                )
+                                nativeAttachedFileNames += att.displayName
+                            } else if (att.pdfPreviewBitmaps.isNotEmpty()) {
+                                att.pdfPreviewBitmaps.take(3).forEachIndexed { idx, bmp ->
+                                    firebaseVisionBitmaps += bmp
+                                    if (useExternalProvider) {
+                                        binaryAttachments += AiBinaryAttachment(
+                                            fileName = "${att.displayName}_page_${idx + 1}.jpg",
+                                            mimeType = "image/jpeg",
+                                            base64Data = PdfResumeExtractor.bitmapToJpegBase64(bmp, quality = 82),
+                                        )
+                                    }
+                                }
+                                renderedPdfPageNames += att.displayName
+                            }
+                        }
+                    }
+                }
+            }
+
+            // If user already uploaded a resume PDF whose local text wasn't extractable (custom fonts/scanned),
+            // automatically attach the vault PDF natively when using Gemini/Anthropic so the AI can read it!
+            val attachedVaultPdfDirectly = if (
+                providerSupportsNativePdf &&
+                resume != null &&
+                resume.extractedText.trim().length < 120 &&
+                activeResumePdfBytes != null &&
+                activeResumePdfBytes.size <= MAX_INLINE_PDF_BYTES &&
+                nativeAttachedFileNames.none { it.equals(resume.fileName, ignoreCase = true) }
+            ) {
+                binaryAttachments += AiBinaryAttachment(
+                    fileName = resume.fileName,
+                    mimeType = "application/pdf",
+                    base64Data = Base64.encodeToString(activeResumePdfBytes, Base64.NO_WRAP),
+                )
+                true
+            } else {
+                false
+            }
+
             val trainingBlock = buildTrainingContextBlock(training, "")
             val historySnippet = history.takeLast(8).joinToString("\n") { m ->
                 val who = if (m.fromUser) "USER" else "AI"
@@ -830,33 +949,44 @@ class RelayDeskAiService(
             val fileContextBlock = buildString {
                 val textAttachments = attachments.filter { !it.isImage && it.extractedText.isNotBlank() }
                 if (textAttachments.isNotEmpty()) {
-                    appendLine("SHARED FILES / APIFY DATA ATTACHED BY USER:")
+                    appendLine("SHARED FILES / DOCUMENTS ATTACHED BY USER:")
                     textAttachments.forEach { file ->
                         appendLine("--- File: ${file.displayName} (${file.mimeType}) ---")
-                        appendLine(file.extractedText.take(12_000))
+                        appendLine(file.extractedText.take(14_000))
                         appendLine("--- End File ---")
                     }
+                }
+                if (nativeAttachedFileNames.isNotEmpty()) {
+                    appendLine("NATIVE PDF DOCUMENTS ATTACHED DIRECTLY TO THIS REQUEST (${nativeAttachedFileNames.joinToString(", ")}):")
+                    appendLine("Read the full attached PDF document(s) natively with all sections, experience, skills, and formatting.")
+                }
+                if (renderedPdfPageNames.isNotEmpty()) {
+                    appendLine("PDF PAGES RENDERED AS HIGH-RES IMAGES FOR VISUAL READING (${renderedPdfPageNames.joinToString(", ")}):")
+                    appendLine("Read every visible line, heading, skill, and detail directly from the attached PDF page image(s).")
                 }
                 val imageAttachments = attachments.filter { it.isImage && it.bitmap != null }
                 if (imageAttachments.isNotEmpty()) {
                     appendLine("SHARED IMAGES ATTACHED (${imageAttachments.size}): ${imageAttachments.joinToString(", ") { it.displayName }}")
                     appendLine("Inspect the attached image(s) carefully—if they show Apify Actor input schemas, JSON configs, scraped job results, Naukri/Indeed filters, or resume screenshots, extract actionable rules and Apify instructions.")
                 }
+                if (attachedVaultPdfDirectly && resume != null) {
+                    appendLine("ACTIVE VAULT RESUME PDF ATTACHED NATIVELY: ${resume.fileName}")
+                }
             }.trim()
 
             val effectiveUserMessage = userMessage.trim().ifBlank {
-                "Analyze the attached image(s)/file(s) and extract any Apify Actor input schema rules, lead filtering rules, or career facts to train my RelayDesk AI."
+                "Analyze the attached image(s)/file(s) and extract any Apify Actor input schema rules, lead filtering rules, or career/resume facts to train my RelayDesk AI."
             }
 
             val prompt = """
-                You are RelayDesk's personal AI Coach, Apify Trainer & Career Brain. The user trains you here by writing naturally or sharing images/screenshots and files (Apify Actor JSON schemas, scraped datasets, CSVs, PDFs, job specs, resumes).
+                You are RelayDesk's personal AI Coach, Apify Trainer & Career Brain. The user trains you here by writing naturally or sharing images/screenshots and files (Apify Actor JSON schemas, scraped datasets, CSVs, PDFs, TXT, DOCX, job specs, resumes).
 
                 Return STRICT JSON:
                 {
-                  "reply": "Your clear, helpful, conversational reply. Confirm what you learned from their text, images, or files and how you'll apply it to Apify scraping, lead scoring, and outreach.",
+                  "reply": "Your clear, helpful, conversational reply. Confirm what you read from their text, images, or PDF/document files and how you'll apply it to Apify scraping, lead scoring, and outreach.",
                   "learnedRules": ["0 to 4 concise permanent training rules (max 180 chars each). Return [] if none."],
                   "apifyInstructionsUpdate": "Concise Apify query rewriting, custom Actor JSON keys, or job-filtering instruction learned from this turn/image/file (or empty string \"\" if none).",
-                  "knowledgeUpdate": "Concise career fact, project detail, or structured note extracted from attached files/images to store in knowledge base (or empty string \"\" if none)."
+                  "knowledgeUpdate": "Concise career fact, resume summary/skills, project detail, or structured note extracted from attached files/images to store in knowledge base (or empty string \"\" if none)."
                 }
 
                 CURRENT AI BRAIN & TRAINED MEMORY:
@@ -883,37 +1013,24 @@ class RelayDeskAiService(
                 $effectiveUserMessage
             """.trimIndent()
 
-            val imageBitmaps = attachments.mapNotNull { if (it.isImage) it.bitmap else null }
-            val (jsonStr, engineLabel) = if (imageBitmaps.isNotEmpty()) {
-                // Multimodal vision analysis always routes through built-in Firebase AI Logic
-                val multimodalContent = content {
-                    text(prompt)
-                    imageBitmaps.forEach { bmp -> image(bmp) }
-                }
-                val raw = streamMultimodalStructuredJson(
-                    primary = primaryTrainingChatModel,
-                    fallback = fallbackTrainingChatModel,
-                    input = multimodalContent,
-                )
-                raw to "Firebase AI Vision ($PRIMARY_MODEL)"
-            } else {
-                executeStructuredWithRouter(
-                    selectedProvider = selectedProvider,
-                    systemPrompt = "You are a personal AI & Apify trainer inside RelayDesk. Return strict JSON with 'reply', 'learnedRules', 'apifyInstructionsUpdate', and 'knowledgeUpdate'.",
-                    prompt = prompt,
-                    primary = primaryTrainingChatModel,
-                    fallback = fallbackTrainingChatModel,
-                    allowPlainTextFallback = true,
-                )
-            }
+            val (jsonStr, engineLabel) = executeStructuredWithRouter(
+                selectedProvider = selectedProvider,
+                systemPrompt = "You are a personal AI & Apify trainer inside RelayDesk. Return strict JSON with 'reply', 'learnedRules', 'apifyInstructionsUpdate', and 'knowledgeUpdate'.",
+                prompt = prompt,
+                primary = primaryTrainingChatModel,
+                fallback = fallbackTrainingChatModel,
+                allowPlainTextFallback = true,
+                attachments = binaryAttachments,
+                firebaseBitmaps = if (!useExternalProvider) firebaseVisionBitmaps.take(4) else emptyList(),
+            )
 
             val obj = JSONObject(jsonStr)
-            val replyText = obj.optString("reply").ifBlank { "Got it — I've noted your guidance." }
+            val replyText = obj.optSafeString("reply").ifBlank { "Got it — I've noted your guidance." }
             val arr = obj.optJSONArray("learnedRules")
             val rules = buildList {
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
-                        val rule = arr.optString(i).trim()
+                        val rule = MultiAiClient.sanitizeModelReplyText(arr.optString(i))
                         if (rule.length >= 4) add(rule.take(260))
                     }
                 }
@@ -924,8 +1041,8 @@ class RelayDeskAiService(
                     reply = replyText,
                     learnedRules = rules,
                     engineLabel = engineLabel,
-                    apifyInstructionsUpdate = obj.optString("apifyInstructionsUpdate").trim().take(1200),
-                    knowledgeUpdate = obj.optString("knowledgeUpdate").trim().take(1500),
+                    apifyInstructionsUpdate = obj.optSafeString("apifyInstructionsUpdate").take(1200),
+                    knowledgeUpdate = obj.optSafeString("knowledgeUpdate").take(1500),
                 )
             )
         } catch (e: TimeoutCancellationException) {
@@ -1101,6 +1218,11 @@ class RelayDeskAiService(
         }.trim()
     }
 
+    private fun JSONObject.optSafeString(key: String): String {
+        if (isNull(key)) return ""
+        return MultiAiClient.sanitizeModelReplyText(optString(key, ""))
+    }
+
     private suspend fun executeStructuredWithRouter(
         selectedProvider: AiProviderProfile?,
         systemPrompt: String,
@@ -1108,6 +1230,8 @@ class RelayDeskAiService(
         primary: GenerativeModel,
         fallback: GenerativeModel,
         allowPlainTextFallback: Boolean = false,
+        attachments: List<AiBinaryAttachment> = emptyList(),
+        firebaseBitmaps: List<Bitmap> = emptyList(),
     ): Pair<String, String> {
         if (selectedProvider != null && selectedProvider.enabled && selectedProvider.apiKey.isNotBlank()) {
             val engineTag = "${selectedProvider.label} (${selectedProvider.effectiveModel})"
@@ -1116,7 +1240,8 @@ class RelayDeskAiService(
                 systemPrompt = systemPrompt,
                 userPrompt = prompt,
                 expectJson = true,
-                maxTokens = 2000,
+                maxTokens = 2048,
+                attachments = attachments,
             )
             val candidate = ext.getOrElse { err ->
                 throw Exception("$engineTag: ${err.localizedMessage ?: "Request failed."}")
@@ -1134,6 +1259,14 @@ class RelayDeskAiService(
                 return wrapped to engineTag
             }
             throw IllegalStateException("$engineTag returned a non-JSON reply. Switch to another live model in Settings → AI Studio.")
+        }
+        if (firebaseBitmaps.isNotEmpty()) {
+            val multimodalContent = content {
+                text(prompt)
+                firebaseBitmaps.forEach { bmp -> image(bmp) }
+            }
+            val raw = streamMultimodalStructuredJson(primary, fallback, multimodalContent)
+            return raw to "Firebase AI Vision ($PRIMARY_MODEL)"
         }
         val raw = streamStructuredJson(primary, fallback, prompt)
         return raw to "Firebase AI Logic ($PRIMARY_MODEL)"
@@ -1211,6 +1344,8 @@ class RelayDeskAiService(
         const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
         const val PRIMARY_TIMEOUT_MS = 25_000L
         const val FALLBACK_TIMEOUT_MS = 35_000L
+        const val MAX_INLINE_PDF_BYTES = 6 * 1024 * 1024
+        val NATIVE_PDF_PROVIDERS = setOf(AiProviderType.GEMINI_API, AiProviderType.ANTHROPIC)
         val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
         val TRANSIENT_SERVER_ERROR_PHRASES = listOf(

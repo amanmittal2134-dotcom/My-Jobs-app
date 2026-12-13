@@ -511,7 +511,11 @@ fun LeadsScreen(
                         )
                     }
                 } else {
-                    items(visibleLeads, key = { it.id.ifBlank { "${it.jobTitle}_${it.companyName}_${it.contactPhone}" } }) { lead ->
+                    items(
+                        items = visibleLeads,
+                        key = { it.id.ifBlank { "${it.jobTitle}_${it.companyName}_${it.contactPhone}" } },
+                        contentType = { "lead_card" },
+                    ) { lead ->
                         LeadCard(
                             lead = lead,
                             sectionIndex = selectedSection,

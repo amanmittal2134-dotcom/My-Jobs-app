@@ -68,11 +68,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
@@ -233,47 +232,10 @@ private fun AuthenticatedWorkspace(
 
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val leads by viewModel.leads.collectAsStateWithLifecycle()
-    val resumes by viewModel.resumes.collectAsStateWithLifecycle()
-    val campaigns by viewModel.campaigns.collectAsStateWithLifecycle()
-    val cloudVaultMeta by viewModel.cloudVaultMeta.collectAsStateWithLifecycle()
-    val secretBundle by viewModel.secretBundle.collectAsStateWithLifecycle()
-    val campaignForm by viewModel.campaignForm.collectAsStateWithLifecycle()
-    val isCampaignRunning by viewModel.isCampaignRunning.collectAsStateWithLifecycle()
-    val campaignProgressLabel by viewModel.campaignProgressLabel.collectAsStateWithLifecycle()
-    val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
-    val lastCreditSummary by viewModel.lastCreditSummary.collectAsStateWithLifecycle()
-    val queueState by viewModel.queueState.collectAsStateWithLifecycle()
     val inboxMessages by viewModel.inboxMessages.collectAsStateWithLifecycle()
-    val sentMessages by viewModel.sentMessages.collectAsStateWithLifecycle()
-    val localDrafts by viewModel.localDrafts.collectAsStateWithLifecycle()
-    val activeMailFolder by viewModel.activeMailFolder.collectAsStateWithLifecycle()
-    val isMailLoading by viewModel.isMailLoading.collectAsStateWithLifecycle()
-    val mailError by viewModel.mailError.collectAsStateWithLifecycle()
-    val zohoInboxLiveStatus by viewModel.zohoInboxLiveStatus.collectAsStateWithLifecycle()
-    val banner by viewModel.banner.collectAsStateWithLifecycle()
-    val testingApifyId by viewModel.testingApifyId.collectAsStateWithLifecycle()
-    val isZohoTesting by viewModel.isZohoTesting.collectAsStateWithLifecycle()
-    val isVaultBusy by viewModel.isVaultBusy.collectAsStateWithLifecycle()
-    val isExtraKeyTesting by viewModel.isExtraKeyTesting.collectAsStateWithLifecycle()
-    val firebaseHealth by viewModel.firebaseHealth.collectAsStateWithLifecycle()
-    val isFirebaseTesting by viewModel.isFirebaseTesting.collectAsStateWithLifecycle()
-    val testingAiProviderId by viewModel.testingAiProviderId.collectAsStateWithLifecycle()
-    val fetchedProviderModels by viewModel.fetchedProviderModels.collectAsStateWithLifecycle()
-    val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
-    val playgroundOutput by viewModel.playgroundOutput.collectAsStateWithLifecycle()
-    val playgroundProviderUsed by viewModel.playgroundProviderUsed.collectAsStateWithLifecycle()
     val aiTrainingProfile by viewModel.aiTrainingProfile.collectAsStateWithLifecycle()
-    val trainerMessages by viewModel.trainerMessages.collectAsStateWithLifecycle()
-    val pendingTrainerAttachments by viewModel.pendingTrainerAttachments.collectAsStateWithLifecycle()
-    val mcpEndpointUrl by viewModel.mcpEndpointUrl.collectAsStateWithLifecycle()
-    val mcpToolsFilter by viewModel.mcpToolsFilter.collectAsStateWithLifecycle()
-    val mcpSessionId by viewModel.mcpSessionId.collectAsStateWithLifecycle()
-    val mcpAccountLabel by viewModel.mcpAccountLabel.collectAsStateWithLifecycle()
-    val mcpTools by viewModel.mcpTools.collectAsStateWithLifecycle()
-    val isMcpBusy by viewModel.isMcpBusy.collectAsStateWithLifecycle()
-    val mcpOutput by viewModel.mcpOutput.collectAsStateWithLifecycle()
-    val mcpLastToolName by viewModel.mcpLastToolName.collectAsStateWithLifecycle()
-    val coverLetterStudioState by viewModel.coverLetterStudioState.collectAsStateWithLifecycle()
+    val banner by viewModel.banner.collectAsStateWithLifecycle()
+    val saveableStateHolder = rememberSaveableStateHolder()
 
     LaunchedEffect(pendingZohoAuthCode) {
         if (!pendingZohoAuthCode.isNullOrBlank()) {
@@ -312,15 +274,8 @@ private fun AuthenticatedWorkspace(
         selectedTab = 0
     }
 
-    val activeApify = secretBundle.apifyAccounts.firstOrNull { it.active && !it.outOfCredits }
-        ?: secretBundle.apifyAccounts.firstOrNull { !it.outOfCredits }
-    val zohoReady = secretBundle.zohoCredentials.isReadyToSend
-    val defaultResume = remember(resumes, preferences.defaultResumeId) { viewModel.getDefaultResume() }
     val readyLeadsCount = remember(leads) { leads.count { it.statusEnum == LeadStatus.READY } }
     val unreadMailCount = remember(inboxMessages) { inboxMessages.count { it.unread } }
-    val aiEnginesCount = remember(secretBundle.aiProviders) {
-        1 + secretBundle.aiProviders.count { it.enabled && it.apiKey.isNotBlank() }
-    }
 
     val resolvedThemeMode = ThemeMode.resolve(preferences.themeMode, preferences.darkTheme)
     val systemDark = isSystemInDarkTheme()
@@ -493,247 +448,77 @@ private fun AuthenticatedWorkspace(
                     }
 
                     Box(modifier = Modifier.weight(1f)) {
-                        when (selectedTab) {
-                            0 -> OverviewScreen(
-                                preferences = preferences,
-                                leads = leads,
-                                sentToday = viewModel.countSentToday(leads),
-                                unreadMailCount = unreadMailCount,
-                                aiEnginesCount = aiEnginesCount,
-                                firebaseHealth = firebaseHealth,
-                                form = campaignForm,
-                                queueState = queueState,
-                                lastCreditSummary = lastCreditSummary,
-                                latestCampaign = campaigns.firstOrNull(),
-                                isCampaignRunning = isCampaignRunning,
-                                campaignProgressLabel = campaignProgressLabel,
-                                isAiBusy = isAiBusy,
-                                activeApifyLabel = activeApify?.label,
-                                zohoConnected = zohoReady,
-                                zohoLiveStatus = zohoInboxLiveStatus,
-                                onUpdateForm = viewModel::updateCampaignForm,
-                                onAutoFillPrompt = viewModel::autoFillCampaignFromPrompt,
-                                onLaunchCampaign = viewModel::launchCampaign,
-                                onToggleQueuePause = viewModel::toggleQueuePauseResume,
-                                onComposeQuickEmail = {
-                                    pendingComposeRequest = ComposeEmailRequest()
-                                    selectedTab = 2
-                                },
-                                onOpenCoverLetterStudio = {
-                                    viewModel.openCoverLetterGenerator(null)
-                                },
-                                onSyncReplies = viewModel::syncRepliesAndBounces,
-                                onToggleZohoAutoPolling = viewModel::toggleZohoAutoPolling,
-                                onOpenRecruiterMessage = { messageId ->
-                                    viewModel.selectMailFolder(com.example.data.MailFolder.RECRUITERS)
-                                    pendingOpenMessageId = messageId
-                                    selectedTab = 2
-                                },
-                                onOpenAiStudio = { openSettingsCategory(SettingsCategory.AI_STUDIO) },
-                                onOpenAiTrainer = { selectedTab = 3 },
-                                onOpenApiKeys = { openSettingsCategory(SettingsCategory.API_KEYS) },
-                                onOpenAppearance = { openSettingsCategory(SettingsCategory.APPEARANCE) },
-                                onJumpToLeads = { selectedTab = 1 },
-                                onOpenSalaryChart = {
-                                    requestedLeadsSection = 5
-                                    leadsSectionRequestVersion++
-                                    selectedTab = 1
-                                },
-                                onJumpToMail = { selectedTab = 2 },
-                            )
-                            1 -> LeadsScreen(
-                                leads = leads,
-                                defaultResume = defaultResume,
-                                queueState = queueState,
-                                cooldownMinutes = preferences.cooldownMinutes,
-                                campaignForm = campaignForm,
-                                isBusy = isCampaignRunning,
-                                isAiBusy = isAiBusy,
-                                onToggleQueuePause = viewModel::toggleQueuePauseResume,
-                                onLaunchBoardScrape = viewModel::launchQuickBoardScrape,
-                                onDirectCompanyLookup = viewModel::runDirectCompanyLookup,
-                                onFindMissingEmails = viewModel::findMissingEmailsForExistingLeads,
-                                onLoadLatestRun = { viewModel.loadLatestApifyRun() },
-                                onClearLeads = viewModel::clearAllLeads,
-                                onUpdateCompanyName = viewModel::updateLeadCompanyName,
-                                onSkipLead = viewModel::skipLead,
-                                onToggleManualApplied = viewModel::toggleManualApplied,
-                                onMoveLeadStage = viewModel::moveLeadToKanbanStage,
-                                onUpdateLeadStageNotes = viewModel::updateLeadStageNotes,
-                                onDraftTailoredEmail = viewModel::draftTailoredEmail,
-                                onOpenCoverLetterStudio = { lead -> viewModel.openCoverLetterGenerator(lead) },
-                                onSendLeadEmail = viewModel::sendLeadEmailNow,
-                                onNotifyMessage = viewModel::notifyCsvExportResult,
-                                requestedSection = requestedLeadsSection,
-                                sectionRequestVersion = leadsSectionRequestVersion,
-                                onJumpToScraper = { selectedTab = 0 },
-                            )
-                            2 -> MailClientScreen(
-                                zohoCredentials = secretBundle.zohoCredentials,
-                                activeFolder = activeMailFolder,
-                                inboxMessages = inboxMessages,
-                                sentMessages = sentMessages,
-                                localDrafts = localDrafts,
-                                leads = leads,
-                                defaultResume = defaultResume,
-                                isLoading = isMailLoading,
-                                isAiBusy = isAiBusy,
-                                errorMessage = mailError,
-                                externalComposeRequest = pendingComposeRequest,
-                                onExternalComposeConsumed = { pendingComposeRequest = null },
-                                externalOpenMessageId = pendingOpenMessageId,
-                                onExternalOpenMessageConsumed = { pendingOpenMessageId = null },
-                                onSelectFolder = viewModel::selectMailFolder,
-                                onRefreshAll = viewModel::refreshAllMail,
-                                onSyncReplies = viewModel::syncRepliesAndBounces,
-                                onToggleStar = viewModel::toggleStarMessage,
-                                onToggleReadStatus = viewModel::toggleReadStatus,
-                                onMarkMessageRead = viewModel::markMessageRead,
-                                onDeleteMessage = viewModel::deleteMailMessage,
-                                onLoadBody = viewModel::loadEmailBody,
-                                onSaveLocalDraft = viewModel::saveLocalDraft,
-                                onDeleteLocalDraft = viewModel::deleteLocalDraft,
-                                onAiAssist = viewModel::generateAiMailAssist,
-                                onSendFullEmail = viewModel::sendFullEmail,
-                                onOpenSettingsApiKeys = { openSettingsCategory(SettingsCategory.API_KEYS) },
-                            )
-                            3 -> AiTrainerScreen(
-                                trainingProfile = aiTrainingProfile,
-                                trainerMessages = trainerMessages,
-                                pendingAttachments = pendingTrainerAttachments,
-                                preferences = preferences,
-                                resumes = resumes,
-                                aiProviders = secretBundle.aiProviders,
-                                isAiBusy = isAiBusy,
-                                onSendChatMessage = viewModel::sendTrainerChatMessage,
-                                onAttachImage = { uri -> viewModel.attachTrainerMedia(uri, isImage = true) },
-                                onAttachFile = { uri -> viewModel.attachTrainerMedia(uri, isImage = false) },
-                                onRemoveAttachment = viewModel::removePendingTrainerAttachment,
-                                onClearChat = viewModel::clearTrainerChat,
-                                onUpdateTrainingProfile = { transform ->
-                                    viewModel.updateAiTrainingProfile(showSuccessToast = true, transform = transform)
-                                },
-                                onAddManualRule = viewModel::addManualTrainedRule,
-                                onRemoveRule = viewModel::removeTrainedRule,
-                                onImportResumePdf = viewModel::importResumePdf,
-                                onSelectPrimaryResume = viewModel::selectPrimaryResume,
-                                onDeleteResume = viewModel::deleteResume,
-                                onUpdatePreferences = viewModel::updatePreferences,
-                                onOpenAiStudioSettings = { openSettingsCategory(SettingsCategory.AI_STUDIO) },
-                                mcpEndpointUrl = mcpEndpointUrl,
-                                mcpToolsFilter = mcpToolsFilter,
-                                mcpSessionId = mcpSessionId,
-                                mcpAccountLabel = mcpAccountLabel,
-                                activeApifyCount = secretBundle.apifyAccounts.count { !it.outOfCredits },
-                                mcpTools = mcpTools,
-                                isMcpBusy = isMcpBusy,
-                                mcpOutput = mcpOutput,
-                                mcpLastToolName = mcpLastToolName,
-                                onConnectMcp = viewModel::connectApifyMcp,
-                                onRunMcpTool = viewModel::runApifyMcpTool,
-                                onAskAiRunMcp = viewModel::askAiToRunApifyMcp,
-                                onImportMcpLeads = viewModel::importMcpOutputAsLeads,
-                                onClearMcpOutput = viewModel::clearMcpOutput,
-                                onOpenApiKeysSettings = { openSettingsCategory(SettingsCategory.API_KEYS) },
-                                defaultEngineId = secretBundle.aiTaskRouting[com.example.data.AiTaskType.PLAYGROUND_RESEARCH.name]
-                                    ?.takeIf { id ->
-                                        id == com.example.data.BUILT_IN_FIREBASE_AI_ID ||
-                                            secretBundle.aiProviders.any { it.id == id && it.enabled && it.apiKey.isNotBlank() }
-                                    }
-                                    ?: secretBundle.aiProviders.firstOrNull { it.enabled && it.apiKey.isNotBlank() }?.id
-                                    ?: com.example.data.BUILT_IN_FIREBASE_AI_ID,
-                            )
-                            else -> SettingsScreen(
-                                ownerEmail = ownerEmail,
-                                preferences = preferences,
-                                apifyAccounts = secretBundle.apifyAccounts,
-                                zohoCredentials = secretBundle.zohoCredentials,
-                                extraApiKeys = secretBundle.extraApiKeys,
-                                aiProviders = secretBundle.aiProviders,
-                                aiTaskRouting = secretBundle.aiTaskRouting,
-                                firebaseHealth = firebaseHealth,
-                                isFirebaseTesting = isFirebaseTesting,
-                                testingAiProviderId = testingAiProviderId,
-                                playgroundOutput = playgroundOutput,
-                                playgroundProviderUsed = playgroundProviderUsed,
-                                fetchedModels = fetchedProviderModels,
-                                isFetchingModels = isFetchingModels,
-                                resumes = resumes,
-                                cloudVaultMeta = cloudVaultMeta,
-                                testingApifyId = testingApifyId,
-                                isZohoTesting = isZohoTesting,
-                                isVaultBusy = isVaultBusy,
-                                isAiBusy = isAiBusy,
-                                isExtraKeyTesting = isExtraKeyTesting,
-                                initialCategory = targetSettingsCategory,
-                                categoryRequestVersion = settingsRequestVersion,
-                                showBackButton = false,
-                                onTestFirebaseConnection = { viewModel.testFirebaseConnection(silent = false) },
-                                onAddAiProvider = viewModel::addAiProvider,
-                                onUpdateAiProvider = viewModel::updateAiProvider,
-                                onFetchModels = viewModel::fetchModelsForProvider,
-                                onClearFetchedModels = viewModel::clearFetchedProviderModels,
-                                onToggleAiProvider = viewModel::toggleAiProviderEnabled,
-                                onTestAiProvider = viewModel::testAiProvider,
-                                onRemoveAiProvider = viewModel::removeAiProvider,
-                                onAssignTaskRoute = viewModel::assignAiTaskRoute,
-                                onUseProviderEverywhere = viewModel::assignAllTasksToProvider,
-                                onRunPlayground = viewModel::runAiPlaygroundTask,
-                                onUpdatePreferences = viewModel::updatePreferences,
-                                onSaveActorIds = viewModel::updateActorIds,
-                                onAddApifyAccount = viewModel::addApifyAccount,
-                                onTestApifyAccount = viewModel::testApifyAccount,
-                                onSetActiveApifyAccount = viewModel::setActiveApifyAccount,
-                                onRemoveApifyAccount = viewModel::removeApifyAccount,
-                                onBuildZohoAuthUrl = viewModel::buildZohoAuthorizeUrl,
-                                onSaveZohoOAuth = viewModel::saveZohoOAuthConfig,
-                                onExchangeZohoCode = { region, clientId, clientSecret, redirectUri, codeOrUrl ->
-                                    viewModel.exchangeZohoAuthCode(
-                                        rawCodeOrUrl = codeOrUrl,
-                                        overrideRegion = region,
-                                        overrideClientId = clientId,
-                                        overrideClientSecret = clientSecret,
-                                        overrideRedirectUri = redirectUri,
-                                    )
-                                },
-                                onSaveZohoSmtpImap = viewModel::saveZohoSmtpImapConfig,
-                                onTestZohoConnection = viewModel::testZohoConnection,
-                                onDisconnectZoho = viewModel::disconnectZoho,
-                                onPurgeZoho = viewModel::purgeZohoCredentials,
-                                onSaveExtraApiKeys = viewModel::saveExtraApiKeys,
-                                onClearExtraApiKeys = viewModel::clearExtraApiKeys,
-                                onTestSerperKey = viewModel::testSerperApiKey,
-                                onTestWebhook = viewModel::testWebhookEndpoint,
-                                onImportResumePdf = viewModel::importResumePdf,
-                                onSelectPrimaryResume = viewModel::selectPrimaryResume,
-                                onDeleteResume = viewModel::deleteResume,
-                                onBackupVault = viewModel::backupVaultToCloud,
-                                onRestoreVault = viewModel::restoreVaultFromCloud,
-                                onSignOut = {
-                                    signOutAccount(credentialManager, scope) {
-                                        onSignedOut()
-                                    }
-                                },
-                            )
+                        saveableStateHolder.SaveableStateProvider(key = selectedTab) {
+                            when (selectedTab) {
+                                0 -> HomeTabHost(
+                                    viewModel = viewModel,
+                                    preferences = preferences,
+                                    leads = leads,
+                                    unreadMailCount = unreadMailCount,
+                                    onComposeQuickEmail = {
+                                        pendingComposeRequest = ComposeEmailRequest()
+                                        selectedTab = 2
+                                    },
+                                    onOpenRecruiterMessage = { messageId ->
+                                        viewModel.selectMailFolder(com.example.data.MailFolder.RECRUITERS)
+                                        pendingOpenMessageId = messageId
+                                        selectedTab = 2
+                                    },
+                                    onOpenSettingsCategory = ::openSettingsCategory,
+                                    onSelectTab = { selectedTab = it },
+                                    onOpenSalaryChart = {
+                                        requestedLeadsSection = 5
+                                        leadsSectionRequestVersion++
+                                        selectedTab = 1
+                                    },
+                                )
+                                1 -> LeadsTabHost(
+                                    viewModel = viewModel,
+                                    preferences = preferences,
+                                    leads = leads,
+                                    requestedSection = requestedLeadsSection,
+                                    sectionRequestVersion = leadsSectionRequestVersion,
+                                    onJumpToScraper = { selectedTab = 0 },
+                                )
+                                2 -> MailTabHost(
+                                    viewModel = viewModel,
+                                    preferences = preferences,
+                                    leads = leads,
+                                    inboxMessages = inboxMessages,
+                                    externalComposeRequest = pendingComposeRequest,
+                                    onExternalComposeConsumed = { pendingComposeRequest = null },
+                                    externalOpenMessageId = pendingOpenMessageId,
+                                    onExternalOpenMessageConsumed = { pendingOpenMessageId = null },
+                                    onOpenSettingsApiKeys = { openSettingsCategory(SettingsCategory.API_KEYS) },
+                                )
+                                3 -> TrainerTabHost(
+                                    viewModel = viewModel,
+                                    preferences = preferences,
+                                    aiTrainingProfile = aiTrainingProfile,
+                                    onOpenSettingsCategory = ::openSettingsCategory,
+                                )
+                                else -> SettingsTabHost(
+                                    viewModel = viewModel,
+                                    ownerEmail = ownerEmail,
+                                    preferences = preferences,
+                                    targetSettingsCategory = targetSettingsCategory,
+                                    settingsRequestVersion = settingsRequestVersion,
+                                    onSignOut = {
+                                        signOutAccount(credentialManager, scope) {
+                                            onSignedOut()
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            CoverLetterStudioSheet(
-                state = coverLetterStudioState,
+            CoverLetterSheetHost(
+                viewModel = viewModel,
+                preferences = preferences,
                 leads = leads,
-                defaultResume = defaultResume,
-                zohoConnected = zohoReady,
-                onDismiss = viewModel::closeCoverLetterGenerator,
-                onSelectSourceMode = viewModel::setCoverLetterSourceMode,
-                onSelectLead = viewModel::selectCoverLetterLead,
-                onUpdateCustomJob = viewModel::updateCoverLetterCustomJob,
-                onCopyLeadToCustomJd = viewModel::copyLeadToCustomCoverLetterJd,
-                onUpdateConfig = viewModel::updateCoverLetterConfig,
-                onUpdateDraftText = viewModel::updateCoverLetterDraftText,
-                onGenerateWithFirebaseAi = viewModel::generateCoverLetterWithFirebaseAi,
-                onSaveDraftToLead = viewModel::saveCoverLetterDraftToLead,
                 onOpenInMailComposer = { to, subject, body, attach ->
                     viewModel.closeCoverLetterGenerator()
                     pendingComposeRequest = ComposeEmailRequest(
@@ -744,15 +529,382 @@ private fun AuthenticatedWorkspace(
                     )
                     selectedTab = 2
                 },
-                onSendViaZoho = { viewModel.sendCoverLetterViaZoho() },
                 onJumpToScraper = { selectedTab = 0 },
-                onNotifyCopied = { msg -> viewModel.notifyCsvExportResult(true, msg) },
-                aiProviders = secretBundle.aiProviders,
-                onSelectEngine = viewModel::selectCoverLetterEngine,
             )
         }
     }
 }
+}
+
+@Composable
+private fun HomeTabHost(
+    viewModel: RelayDeskViewModel,
+    preferences: com.example.data.WorkspacePreferences,
+    leads: List<com.example.data.JobLead>,
+    unreadMailCount: Int,
+    onComposeQuickEmail: () -> Unit,
+    onOpenRecruiterMessage: (String) -> Unit,
+    onOpenSettingsCategory: (SettingsCategory) -> Unit,
+    onSelectTab: (Int) -> Unit,
+    onOpenSalaryChart: () -> Unit,
+) {
+    val secretBundle by viewModel.secretBundle.collectAsStateWithLifecycle()
+    val campaigns by viewModel.campaigns.collectAsStateWithLifecycle()
+    val campaignForm by viewModel.campaignForm.collectAsStateWithLifecycle()
+    val isCampaignRunning by viewModel.isCampaignRunning.collectAsStateWithLifecycle()
+    val campaignProgressLabel by viewModel.campaignProgressLabel.collectAsStateWithLifecycle()
+    val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
+    val lastCreditSummary by viewModel.lastCreditSummary.collectAsStateWithLifecycle()
+    val queueState by viewModel.queueState.collectAsStateWithLifecycle()
+    val firebaseHealth by viewModel.firebaseHealth.collectAsStateWithLifecycle()
+    val zohoInboxLiveStatus by viewModel.zohoInboxLiveStatus.collectAsStateWithLifecycle()
+
+    val sentToday = remember(leads) { viewModel.countSentToday(leads) }
+    val activeApify = remember(secretBundle.apifyAccounts) {
+        secretBundle.apifyAccounts.firstOrNull { it.active && !it.outOfCredits }
+            ?: secretBundle.apifyAccounts.firstOrNull { !it.outOfCredits }
+    }
+    val aiEnginesCount = remember(secretBundle.aiProviders) {
+        1 + secretBundle.aiProviders.count { it.enabled && it.apiKey.isNotBlank() }
+    }
+
+    OverviewScreen(
+        preferences = preferences,
+        leads = leads,
+        sentToday = sentToday,
+        unreadMailCount = unreadMailCount,
+        aiEnginesCount = aiEnginesCount,
+        firebaseHealth = firebaseHealth,
+        form = campaignForm,
+        queueState = queueState,
+        lastCreditSummary = lastCreditSummary,
+        latestCampaign = campaigns.firstOrNull(),
+        isCampaignRunning = isCampaignRunning,
+        campaignProgressLabel = campaignProgressLabel,
+        isAiBusy = isAiBusy,
+        activeApifyLabel = activeApify?.label,
+        zohoConnected = secretBundle.zohoCredentials.isReadyToSend,
+        zohoLiveStatus = zohoInboxLiveStatus,
+        onUpdateForm = viewModel::updateCampaignForm,
+        onAutoFillPrompt = viewModel::autoFillCampaignFromPrompt,
+        onLaunchCampaign = viewModel::launchCampaign,
+        onToggleQueuePause = viewModel::toggleQueuePauseResume,
+        onComposeQuickEmail = onComposeQuickEmail,
+        onOpenCoverLetterStudio = { viewModel.openCoverLetterGenerator(null) },
+        onSyncReplies = viewModel::syncRepliesAndBounces,
+        onToggleZohoAutoPolling = viewModel::toggleZohoAutoPolling,
+        onOpenRecruiterMessage = onOpenRecruiterMessage,
+        onOpenAiStudio = { onOpenSettingsCategory(SettingsCategory.AI_STUDIO) },
+        onOpenAiTrainer = { onSelectTab(3) },
+        onOpenApiKeys = { onOpenSettingsCategory(SettingsCategory.API_KEYS) },
+        onOpenAppearance = { onOpenSettingsCategory(SettingsCategory.APPEARANCE) },
+        onJumpToLeads = { onSelectTab(1) },
+        onOpenSalaryChart = onOpenSalaryChart,
+        onJumpToMail = { onSelectTab(2) },
+    )
+}
+
+@Composable
+private fun LeadsTabHost(
+    viewModel: RelayDeskViewModel,
+    preferences: com.example.data.WorkspacePreferences,
+    leads: List<com.example.data.JobLead>,
+    requestedSection: Int?,
+    sectionRequestVersion: Int,
+    onJumpToScraper: () -> Unit,
+) {
+    val resumes by viewModel.resumes.collectAsStateWithLifecycle()
+    val queueState by viewModel.queueState.collectAsStateWithLifecycle()
+    val campaignForm by viewModel.campaignForm.collectAsStateWithLifecycle()
+    val isCampaignRunning by viewModel.isCampaignRunning.collectAsStateWithLifecycle()
+    val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
+    val defaultResume = remember(resumes, preferences.defaultResumeId) { viewModel.getDefaultResume() }
+
+    LeadsScreen(
+        leads = leads,
+        defaultResume = defaultResume,
+        queueState = queueState,
+        cooldownMinutes = preferences.cooldownMinutes,
+        campaignForm = campaignForm,
+        isBusy = isCampaignRunning,
+        isAiBusy = isAiBusy,
+        onToggleQueuePause = viewModel::toggleQueuePauseResume,
+        onLaunchBoardScrape = viewModel::launchQuickBoardScrape,
+        onDirectCompanyLookup = viewModel::runDirectCompanyLookup,
+        onFindMissingEmails = viewModel::findMissingEmailsForExistingLeads,
+        onLoadLatestRun = { viewModel.loadLatestApifyRun() },
+        onClearLeads = viewModel::clearAllLeads,
+        onUpdateCompanyName = viewModel::updateLeadCompanyName,
+        onSkipLead = viewModel::skipLead,
+        onToggleManualApplied = viewModel::toggleManualApplied,
+        onMoveLeadStage = viewModel::moveLeadToKanbanStage,
+        onUpdateLeadStageNotes = viewModel::updateLeadStageNotes,
+        onDraftTailoredEmail = viewModel::draftTailoredEmail,
+        onOpenCoverLetterStudio = { lead -> viewModel.openCoverLetterGenerator(lead) },
+        onSendLeadEmail = viewModel::sendLeadEmailNow,
+        onNotifyMessage = viewModel::notifyCsvExportResult,
+        requestedSection = requestedSection,
+        sectionRequestVersion = sectionRequestVersion,
+        onJumpToScraper = onJumpToScraper,
+    )
+}
+
+@Composable
+private fun MailTabHost(
+    viewModel: RelayDeskViewModel,
+    preferences: com.example.data.WorkspacePreferences,
+    leads: List<com.example.data.JobLead>,
+    inboxMessages: List<com.example.data.MailMessage>,
+    externalComposeRequest: ComposeEmailRequest?,
+    onExternalComposeConsumed: () -> Unit,
+    externalOpenMessageId: String?,
+    onExternalOpenMessageConsumed: () -> Unit,
+    onOpenSettingsApiKeys: () -> Unit,
+) {
+    val secretBundle by viewModel.secretBundle.collectAsStateWithLifecycle()
+    val resumes by viewModel.resumes.collectAsStateWithLifecycle()
+    val sentMessages by viewModel.sentMessages.collectAsStateWithLifecycle()
+    val localDrafts by viewModel.localDrafts.collectAsStateWithLifecycle()
+    val activeMailFolder by viewModel.activeMailFolder.collectAsStateWithLifecycle()
+    val isMailLoading by viewModel.isMailLoading.collectAsStateWithLifecycle()
+    val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
+    val mailError by viewModel.mailError.collectAsStateWithLifecycle()
+    val defaultResume = remember(resumes, preferences.defaultResumeId) { viewModel.getDefaultResume() }
+
+    MailClientScreen(
+        zohoCredentials = secretBundle.zohoCredentials,
+        activeFolder = activeMailFolder,
+        inboxMessages = inboxMessages,
+        sentMessages = sentMessages,
+        localDrafts = localDrafts,
+        leads = leads,
+        defaultResume = defaultResume,
+        isLoading = isMailLoading,
+        isAiBusy = isAiBusy,
+        errorMessage = mailError,
+        externalComposeRequest = externalComposeRequest,
+        onExternalComposeConsumed = onExternalComposeConsumed,
+        externalOpenMessageId = externalOpenMessageId,
+        onExternalOpenMessageConsumed = onExternalOpenMessageConsumed,
+        onSelectFolder = viewModel::selectMailFolder,
+        onRefreshAll = viewModel::refreshAllMail,
+        onSyncReplies = viewModel::syncRepliesAndBounces,
+        onToggleStar = viewModel::toggleStarMessage,
+        onToggleReadStatus = viewModel::toggleReadStatus,
+        onMarkMessageRead = viewModel::markMessageRead,
+        onDeleteMessage = viewModel::deleteMailMessage,
+        onLoadBody = viewModel::loadEmailBody,
+        onSaveLocalDraft = viewModel::saveLocalDraft,
+        onDeleteLocalDraft = viewModel::deleteLocalDraft,
+        onAiAssist = viewModel::generateAiMailAssist,
+        onSendFullEmail = viewModel::sendFullEmail,
+        onOpenSettingsApiKeys = onOpenSettingsApiKeys,
+    )
+}
+
+@Composable
+private fun TrainerTabHost(
+    viewModel: RelayDeskViewModel,
+    preferences: com.example.data.WorkspacePreferences,
+    aiTrainingProfile: com.example.data.AiTrainingProfile,
+    onOpenSettingsCategory: (SettingsCategory) -> Unit,
+) {
+    val secretBundle by viewModel.secretBundle.collectAsStateWithLifecycle()
+    val resumes by viewModel.resumes.collectAsStateWithLifecycle()
+    val trainerMessages by viewModel.trainerMessages.collectAsStateWithLifecycle()
+    val pendingTrainerAttachments by viewModel.pendingTrainerAttachments.collectAsStateWithLifecycle()
+    val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
+    val mcpEndpointUrl by viewModel.mcpEndpointUrl.collectAsStateWithLifecycle()
+    val mcpToolsFilter by viewModel.mcpToolsFilter.collectAsStateWithLifecycle()
+    val mcpSessionId by viewModel.mcpSessionId.collectAsStateWithLifecycle()
+    val mcpAccountLabel by viewModel.mcpAccountLabel.collectAsStateWithLifecycle()
+    val mcpTools by viewModel.mcpTools.collectAsStateWithLifecycle()
+    val isMcpBusy by viewModel.isMcpBusy.collectAsStateWithLifecycle()
+    val mcpOutput by viewModel.mcpOutput.collectAsStateWithLifecycle()
+    val mcpLastToolName by viewModel.mcpLastToolName.collectAsStateWithLifecycle()
+
+    val defaultEngineId = remember(secretBundle.aiTaskRouting, secretBundle.aiProviders) {
+        secretBundle.aiTaskRouting[com.example.data.AiTaskType.PLAYGROUND_RESEARCH.name]
+            ?.takeIf { id ->
+                id == com.example.data.BUILT_IN_FIREBASE_AI_ID ||
+                    secretBundle.aiProviders.any { it.id == id && it.enabled && it.apiKey.isNotBlank() }
+            }
+            ?: secretBundle.aiProviders.firstOrNull { it.enabled && it.apiKey.isNotBlank() }?.id
+            ?: com.example.data.BUILT_IN_FIREBASE_AI_ID
+    }
+
+    AiTrainerScreen(
+        trainingProfile = aiTrainingProfile,
+        trainerMessages = trainerMessages,
+        pendingAttachments = pendingTrainerAttachments,
+        preferences = preferences,
+        resumes = resumes,
+        aiProviders = secretBundle.aiProviders,
+        isAiBusy = isAiBusy,
+        onSendChatMessage = viewModel::sendTrainerChatMessage,
+        onAttachImage = { uri -> viewModel.attachTrainerMedia(uri, isImage = true) },
+        onAttachFile = { uri -> viewModel.attachTrainerMedia(uri, isImage = false) },
+        onRemoveAttachment = viewModel::removePendingTrainerAttachment,
+        onClearChat = viewModel::clearTrainerChat,
+        onUpdateTrainingProfile = { transform ->
+            viewModel.updateAiTrainingProfile(showSuccessToast = true, transform = transform)
+        },
+        onAddManualRule = viewModel::addManualTrainedRule,
+        onRemoveRule = viewModel::removeTrainedRule,
+        onImportResumePdf = viewModel::importResumePdf,
+        onSelectPrimaryResume = viewModel::selectPrimaryResume,
+        onDeleteResume = viewModel::deleteResume,
+        onUpdatePreferences = viewModel::updatePreferences,
+        onOpenAiStudioSettings = { onOpenSettingsCategory(SettingsCategory.AI_STUDIO) },
+        mcpEndpointUrl = mcpEndpointUrl,
+        mcpToolsFilter = mcpToolsFilter,
+        mcpSessionId = mcpSessionId,
+        mcpAccountLabel = mcpAccountLabel,
+        activeApifyCount = remember(secretBundle.apifyAccounts) { secretBundle.apifyAccounts.count { !it.outOfCredits } },
+        mcpTools = mcpTools,
+        isMcpBusy = isMcpBusy,
+        mcpOutput = mcpOutput,
+        mcpLastToolName = mcpLastToolName,
+        onConnectMcp = viewModel::connectApifyMcp,
+        onRunMcpTool = viewModel::runApifyMcpTool,
+        onAskAiRunMcp = viewModel::askAiToRunApifyMcp,
+        onImportMcpLeads = viewModel::importMcpOutputAsLeads,
+        onClearMcpOutput = viewModel::clearMcpOutput,
+        onOpenApiKeysSettings = { onOpenSettingsCategory(SettingsCategory.API_KEYS) },
+        defaultEngineId = defaultEngineId,
+    )
+}
+
+@Composable
+private fun SettingsTabHost(
+    viewModel: RelayDeskViewModel,
+    ownerEmail: String,
+    preferences: com.example.data.WorkspacePreferences,
+    targetSettingsCategory: SettingsCategory,
+    settingsRequestVersion: Int,
+    onSignOut: () -> Unit,
+) {
+    val secretBundle by viewModel.secretBundle.collectAsStateWithLifecycle()
+    val resumes by viewModel.resumes.collectAsStateWithLifecycle()
+    val cloudVaultMeta by viewModel.cloudVaultMeta.collectAsStateWithLifecycle()
+    val firebaseHealth by viewModel.firebaseHealth.collectAsStateWithLifecycle()
+    val isFirebaseTesting by viewModel.isFirebaseTesting.collectAsStateWithLifecycle()
+    val testingAiProviderId by viewModel.testingAiProviderId.collectAsStateWithLifecycle()
+    val playgroundOutput by viewModel.playgroundOutput.collectAsStateWithLifecycle()
+    val playgroundProviderUsed by viewModel.playgroundProviderUsed.collectAsStateWithLifecycle()
+    val fetchedProviderModels by viewModel.fetchedProviderModels.collectAsStateWithLifecycle()
+    val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
+    val testingApifyId by viewModel.testingApifyId.collectAsStateWithLifecycle()
+    val isZohoTesting by viewModel.isZohoTesting.collectAsStateWithLifecycle()
+    val isVaultBusy by viewModel.isVaultBusy.collectAsStateWithLifecycle()
+    val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
+    val isExtraKeyTesting by viewModel.isExtraKeyTesting.collectAsStateWithLifecycle()
+
+    SettingsScreen(
+        ownerEmail = ownerEmail,
+        preferences = preferences,
+        apifyAccounts = secretBundle.apifyAccounts,
+        zohoCredentials = secretBundle.zohoCredentials,
+        extraApiKeys = secretBundle.extraApiKeys,
+        aiProviders = secretBundle.aiProviders,
+        aiTaskRouting = secretBundle.aiTaskRouting,
+        firebaseHealth = firebaseHealth,
+        isFirebaseTesting = isFirebaseTesting,
+        testingAiProviderId = testingAiProviderId,
+        playgroundOutput = playgroundOutput,
+        playgroundProviderUsed = playgroundProviderUsed,
+        fetchedModels = fetchedProviderModels,
+        isFetchingModels = isFetchingModels,
+        resumes = resumes,
+        cloudVaultMeta = cloudVaultMeta,
+        testingApifyId = testingApifyId,
+        isZohoTesting = isZohoTesting,
+        isVaultBusy = isVaultBusy,
+        isAiBusy = isAiBusy,
+        isExtraKeyTesting = isExtraKeyTesting,
+        initialCategory = targetSettingsCategory,
+        categoryRequestVersion = settingsRequestVersion,
+        showBackButton = false,
+        onTestFirebaseConnection = { viewModel.testFirebaseConnection(silent = false) },
+        onAddAiProvider = viewModel::addAiProvider,
+        onUpdateAiProvider = viewModel::updateAiProvider,
+        onFetchModels = viewModel::fetchModelsForProvider,
+        onClearFetchedModels = viewModel::clearFetchedProviderModels,
+        onToggleAiProvider = viewModel::toggleAiProviderEnabled,
+        onTestAiProvider = viewModel::testAiProvider,
+        onRemoveAiProvider = viewModel::removeAiProvider,
+        onAssignTaskRoute = viewModel::assignAiTaskRoute,
+        onUseProviderEverywhere = viewModel::assignAllTasksToProvider,
+        onRunPlayground = viewModel::runAiPlaygroundTask,
+        onUpdatePreferences = viewModel::updatePreferences,
+        onSaveActorIds = viewModel::updateActorIds,
+        onAddApifyAccount = viewModel::addApifyAccount,
+        onTestApifyAccount = viewModel::testApifyAccount,
+        onSetActiveApifyAccount = viewModel::setActiveApifyAccount,
+        onRemoveApifyAccount = viewModel::removeApifyAccount,
+        onBuildZohoAuthUrl = viewModel::buildZohoAuthorizeUrl,
+        onSaveZohoOAuth = viewModel::saveZohoOAuthConfig,
+        onExchangeZohoCode = { region, clientId, clientSecret, redirectUri, codeOrUrl ->
+            viewModel.exchangeZohoAuthCode(
+                rawCodeOrUrl = codeOrUrl,
+                overrideRegion = region,
+                overrideClientId = clientId,
+                overrideClientSecret = clientSecret,
+                overrideRedirectUri = redirectUri,
+            )
+        },
+        onSaveZohoSmtpImap = viewModel::saveZohoSmtpImapConfig,
+        onTestZohoConnection = viewModel::testZohoConnection,
+        onDisconnectZoho = viewModel::disconnectZoho,
+        onPurgeZoho = viewModel::purgeZohoCredentials,
+        onSaveExtraApiKeys = viewModel::saveExtraApiKeys,
+        onClearExtraApiKeys = viewModel::clearExtraApiKeys,
+        onTestSerperKey = viewModel::testSerperApiKey,
+        onTestWebhook = viewModel::testWebhookEndpoint,
+        onImportResumePdf = viewModel::importResumePdf,
+        onSelectPrimaryResume = viewModel::selectPrimaryResume,
+        onDeleteResume = viewModel::deleteResume,
+        onBackupVault = viewModel::backupVaultToCloud,
+        onRestoreVault = viewModel::restoreVaultFromCloud,
+        onSignOut = onSignOut,
+    )
+}
+
+@Composable
+private fun CoverLetterSheetHost(
+    viewModel: RelayDeskViewModel,
+    preferences: com.example.data.WorkspacePreferences,
+    leads: List<com.example.data.JobLead>,
+    onOpenInMailComposer: (String, String, String, Boolean) -> Unit,
+    onJumpToScraper: () -> Unit,
+) {
+    val coverLetterStudioState by viewModel.coverLetterStudioState.collectAsStateWithLifecycle()
+    if (!coverLetterStudioState.isOpen) return
+    val secretBundle by viewModel.secretBundle.collectAsStateWithLifecycle()
+    val resumes by viewModel.resumes.collectAsStateWithLifecycle()
+    val defaultResume = remember(resumes, preferences.defaultResumeId) { viewModel.getDefaultResume() }
+
+    CoverLetterStudioSheet(
+        state = coverLetterStudioState,
+        leads = leads,
+        defaultResume = defaultResume,
+        zohoConnected = secretBundle.zohoCredentials.isReadyToSend,
+        onDismiss = viewModel::closeCoverLetterGenerator,
+        onSelectSourceMode = viewModel::setCoverLetterSourceMode,
+        onSelectLead = viewModel::selectCoverLetterLead,
+        onUpdateCustomJob = viewModel::updateCoverLetterCustomJob,
+        onCopyLeadToCustomJd = viewModel::copyLeadToCustomCoverLetterJd,
+        onUpdateConfig = viewModel::updateCoverLetterConfig,
+        onUpdateDraftText = viewModel::updateCoverLetterDraftText,
+        onGenerateWithFirebaseAi = viewModel::generateCoverLetterWithFirebaseAi,
+        onSaveDraftToLead = viewModel::saveCoverLetterDraftToLead,
+        onOpenInMailComposer = onOpenInMailComposer,
+        onSendViaZoho = { viewModel.sendCoverLetterViaZoho() },
+        onJumpToScraper = onJumpToScraper,
+        onNotifyCopied = { msg -> viewModel.notifyCsvExportResult(true, msg) },
+        aiProviders = secretBundle.aiProviders,
+        onSelectEngine = viewModel::selectCoverLetterEngine,
+    )
 }
 
 @Composable
@@ -764,31 +916,34 @@ private fun FloatingCapsuleNavigationDock(
     onSelectTab: (Int) -> Unit,
 ) {
     val isDark = LocalIsDarkTheme.current
-    val glassSpec = LocalGlassSpec.current
     val primary = MaterialTheme.colorScheme.primary
 
-    val capsuleBaseBrush = if (isDark) {
-        Brush.verticalGradient(
-            listOf(
-                Color(0xFF1E242E).copy(alpha = 0.88f),
-                Color(0xFF11151B).copy(alpha = 0.92f),
+    val capsuleBaseBrush = remember(isDark) {
+        if (isDark) {
+            Brush.verticalGradient(
+                listOf(
+                    Color(0xFF1E242E).copy(alpha = 0.90f),
+                    Color(0xFF11151B).copy(alpha = 0.95f),
+                )
             )
-        )
-    } else {
-        Brush.verticalGradient(
+        } else {
+            Brush.verticalGradient(
+                listOf(
+                    Color(0xFF282B28).copy(alpha = 0.94f),
+                    Color(0xFF181A18).copy(alpha = 0.97f),
+                )
+            )
+        }
+    }
+    val capsuleRimBrush = remember(isDark, primary) {
+        Brush.linearGradient(
             listOf(
-                Color(0xFF282B28).copy(alpha = 0.94f),
-                Color(0xFF181A18).copy(alpha = 0.96f),
+                Color.White.copy(alpha = if (isDark) 0.36f else 0.42f),
+                primary.copy(alpha = 0.32f),
+                Color.White.copy(alpha = 0.14f),
             )
         )
     }
-    val capsuleRimBrush = Brush.linearGradient(
-        listOf(
-            Color.White.copy(alpha = if (isDark) 0.36f else 0.42f),
-            primary.copy(alpha = 0.32f),
-            Color.White.copy(alpha = 0.14f),
-        )
-    )
     val activeAccentDot = Color(0xFFB7E048)
 
     Box(
@@ -798,71 +953,54 @@ private fun FloatingCapsuleNavigationDock(
             .padding(horizontal = 20.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Box(
+        Row(
             modifier = Modifier
                 .widthIn(max = 330.dp)
                 .shadow(
-                    elevation = if (isDark) 18.dp else 14.dp,
+                    elevation = 8.dp,
                     shape = CircleShape,
-                    ambientColor = Color.Black.copy(alpha = 0.45f),
-                    spotColor = Color.Black.copy(alpha = 0.45f),
+                    ambientColor = Color.Black.copy(alpha = 0.38f),
+                    spotColor = Color.Black.copy(alpha = 0.38f),
                 )
-                .clip(CircleShape),
+                .clip(CircleShape)
+                .background(capsuleBaseBrush)
+                .border(width = 1.dp, brush = capsuleRimBrush, shape = CircleShape)
+                .padding(horizontal = 7.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Subtle GPU-blurred dark frosted glass underlay behind the dock
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .then(
-                        if (glassSpec.enabled && glassSpec.blurRadiusDp > 0.dp) {
-                            Modifier.blur(glassSpec.blurRadiusDp.coerceAtMost(20.dp), BlurredEdgeTreatment.Rectangle)
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .background(capsuleBaseBrush)
-            )
-
-            Row(
-                modifier = Modifier
-                    .background(Color.Transparent)
-                    .border(width = 1.dp, brush = capsuleRimBrush, shape = CircleShape)
-                    .padding(horizontal = 7.dp, vertical = 7.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                NAV_DESTINATIONS.forEachIndexed { index, dest ->
-                    val isSelected = selectedTab == index
-                    val label = stringResource(dest.labelRes)
-                    val badgeCount = when (index) {
-                        1 -> readyLeadsCount
-                        2 -> unreadMailCount
-                        3 -> trainedRulesCount
-                        else -> 0
-                    }
-                    val podBg by animateColorAsState(
-                        targetValue = if (isSelected) {
-                            Color.White
-                        } else {
-                            Color.White.copy(alpha = 0.10f)
-                        },
-                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        label = "dock_pod_bg",
-                    )
-                    val iconTint by animateColorAsState(
-                        targetValue = if (isSelected) {
-                            Color(0xFF141614)
-                        } else {
-                            Color.White.copy(alpha = 0.86f)
-                        },
-                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        label = "dock_pod_icon",
-                    )
-                    val podScale by animateFloatAsState(
-                        targetValue = if (isSelected) 1.0f else 0.96f,
-                        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-                        label = "dock_pod_scale",
-                    )
+            NAV_DESTINATIONS.forEachIndexed { index, dest ->
+                val isSelected = selectedTab == index
+                val label = stringResource(dest.labelRes)
+                val badgeCount = when (index) {
+                    1 -> readyLeadsCount
+                    2 -> unreadMailCount
+                    3 -> trainedRulesCount
+                    else -> 0
+                }
+                val podBg by animateColorAsState(
+                    targetValue = if (isSelected) {
+                        Color.White
+                    } else {
+                        Color.White.copy(alpha = 0.10f)
+                    },
+                    animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                    label = "dock_pod_bg",
+                )
+                val iconTint by animateColorAsState(
+                    targetValue = if (isSelected) {
+                        Color(0xFF141614)
+                    } else {
+                        Color.White.copy(alpha = 0.86f)
+                    },
+                    animationSpec = spring(stiffness = Spring.StiffnessMedium),
+                    label = "dock_pod_icon",
+                )
+                val podScale by animateFloatAsState(
+                    targetValue = if (isSelected) 1.0f else 0.96f,
+                    animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+                    label = "dock_pod_scale",
+                )
 
                     Box(
                         modifier = Modifier
@@ -940,7 +1078,6 @@ private fun FloatingCapsuleNavigationDock(
             }
         }
     }
-}
 
 @Composable
 private fun NavIconWithBadge(

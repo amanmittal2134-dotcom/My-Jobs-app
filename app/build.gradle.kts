@@ -12,12 +12,22 @@ android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
+  val resolvedVersionCode = (
+    providers.gradleProperty("appVersionCode").orNull
+      ?: providers.environmentVariable("APP_VERSION_CODE").orNull
+  )?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+
+  val resolvedVersionName = (
+    providers.gradleProperty("appVersionName").orNull
+      ?: providers.environmentVariable("APP_VERSION_NAME").orNull
+  )?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0"
+
   defaultConfig {
     applicationId = "com.aistudio.relaydesk.qvkzpm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = resolvedVersionCode
+    versionName = resolvedVersionName
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

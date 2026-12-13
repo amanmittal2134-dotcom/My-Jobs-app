@@ -2328,23 +2328,45 @@ class RelayDeskViewModel(
         viewModelScope.launch {
             _isAiBusy.value = true
             val loaded = PdfResumeExtractor.readFromUri(appContext, uri).getOrElse { err ->
-                postError(err.toFriendlyMessage("Could not read PDF file."))
+                postError(err.toFriendlyMessage("Could not read resume file."))
                 _isAiBusy.value = false
                 return@launch
             }
 
             var candidateName = preferences.value.senderFullName.ifBlank { loaded.fileName.substringBeforeLast('.') }
             var summary = ""
-            var skills = ApifyNormalizer.extractSkills(loaded.extractedText)
+            var extractedText = loaded.extractedText
+            var skills = ApifyNormalizer.extractSkills(extractedText)
 
-            if (loaded.extractedText.length > 40) {
-                val provider = resolveProviderForTask(AiTaskType.RESUME_ANALYZER)
-                aiService.extractResumeProfile(loaded.fileName, loaded.extractedText, selectedProvider = provider)
-                    .onSuccess { profile ->
+            val needsVisualPdfRead = loaded.isPdf && extractedText.trim().length < 120
+            val pdfPageBitmaps = if (needsVisualPdfRead) {
+                PdfResumeExtractor.renderPdfPagesToBitmaps(appContext, loaded.bytes, maxPages = 3)
+            } else emptyList()
+
+            try {
+                if (extractedText.length > 20 || loaded.isPdf) {
+                    val provider = resolveProviderForTask(AiTaskType.RESUME_ANALYZER)
+                    aiService.extractResumeProfile(
+                        fileName = loaded.fileName,
+                        rawText = extractedText,
+                        selectedProvider = provider,
+                        rawPdfBytes = if (loaded.isPdf) loaded.bytes else null,
+                        pdfPageBitmaps = pdfPageBitmaps,
+                    ).onSuccess { profile ->
                         if (profile.candidateName.isNotBlank()) candidateName = profile.candidateName
                         summary = profile.summary
-                        if (profile.skills.isNotEmpty()) skills = profile.skills
+                        if (profile.fullExtractedText.length > extractedText.length) {
+                            extractedText = profile.fullExtractedText
+                        }
+                        if (profile.skills.isNotEmpty()) {
+                            skills = profile.skills
+                        } else if (skills.isEmpty() && extractedText.isNotBlank()) {
+                            skills = ApifyNormalizer.extractSkills(extractedText)
+                        }
                     }
+                }
+            } finally {
+                pdfPageBitmaps.forEach { bmp -> runCatching { if (!bmp.isRecycled) bmp.recycle() } }
             }
 
             val isFirst = resumes.value.isEmpty()
@@ -2355,7 +2377,7 @@ class RelayDeskViewModel(
                 candidateName = candidateName,
                 candidateSummary = summary,
                 extractedSkills = skills,
-                extractedText = loaded.extractedText,
+                extractedText = extractedText,
                 primaryResume = isFirst,
                 pdfBase64 = loaded.base64ForCloud,
             )
@@ -2364,7 +2386,13 @@ class RelayDeskViewModel(
                 if (isFirst) {
                     repository.savePreferences(preferences.value.copy(defaultResumeId = newId))
                 }
-                postSuccess("Uploaded ${loaded.fileName} (${skills.size} skills extracted).")
+                val detail = when {
+                    skills.isNotEmpty() -> "${skills.size} skills extracted"
+                    extractedText.isNotBlank() -> "${extractedText.length} chars parsed"
+                    loaded.isPdf -> "native PDF saved for AI & email attachment"
+                    else -> "saved"
+                }
+                postSuccess("Uploaded ${loaded.fileName} ($detail).")
             }.onFailure { err ->
                 postError(err.toFriendlyMessage("Failed to save resume."))
             }
@@ -2777,7 +2805,7 @@ class RelayDeskViewModel(
                     }
                     val displayName = PdfResumeExtractor.resolveDisplayName(appContext, uri)
                         .orEmpty()
-                        .ifBlank { if (isImage) "screenshot.jpg" else "apify_data.txt" }
+                        .ifBlank { if (isImage) "screenshot.jpg" else "document.txt" }
                     val rawBytes = readUriBoundedBytes(uri, MAX_TRAINER_ATTACHMENT_BYTES)
                         ?: throw IllegalArgumentException("Could not open selected file.")
 
@@ -2794,26 +2822,34 @@ class RelayDeskViewModel(
                             sizeBytes = rawBytes.size.toLong(),
                         )
                     } else {
-                        val isPdf = mime.contains("pdf", ignoreCase = true) ||
-                            displayName.endsWith(".pdf", ignoreCase = true) ||
-                            (rawBytes.size >= 5 && String(rawBytes, 0, 5, Charsets.US_ASCII) == "%PDF-")
-                        val extracted = if (isPdf) {
-                            PdfResumeExtractor.extractReadableTextFromPdf(rawBytes)
-                        } else {
-                            String(rawBytes, Charsets.UTF_8)
-                                .replace('\u0000', ' ')
-                                .trim()
-                                .take(18_000)
+                        val isPdf = PdfResumeExtractor.isPdfHeader(rawBytes) ||
+                            mime.contains("pdf", ignoreCase = true) ||
+                            displayName.endsWith(".pdf", ignoreCase = true)
+                        val extracted = PdfResumeExtractor.extractDocumentText(
+                            bytes = rawBytes,
+                            fileName = displayName,
+                            mimeType = mime,
+                        )
+                        val pdfPages = if (isPdf && extracted.isBlank()) {
+                            PdfResumeExtractor.renderPdfPagesToBitmaps(appContext, rawBytes, maxPages = 3)
+                        } else emptyList()
+
+                        if (!isPdf && extracted.isBlank()) {
+                            throw IllegalArgumentException(
+                                "Could not extract readable text from $displayName. Supported formats: PDF, TXT, DOCX, MD, CSV, JSON, RTF, HTML."
+                            )
                         }
-                        if (extracted.isBlank()) {
-                            throw IllegalArgumentException("No readable text or JSON found inside $displayName.")
+                        if (isPdf && !PdfResumeExtractor.isPdfHeader(rawBytes) && extracted.isBlank()) {
+                            throw IllegalArgumentException("$displayName is not a valid PDF file.")
                         }
                         TrainerAttachment(
                             id = "att_${UUID.randomUUID().toString().replace("-", "").take(8)}",
                             displayName = displayName,
-                            mimeType = mime,
+                            mimeType = if (isPdf) "application/pdf" else mime,
                             isImage = false,
                             extractedText = extracted,
+                            rawBytes = if (isPdf) rawBytes else null,
+                            pdfPreviewBitmaps = pdfPages,
                             sizeBytes = rawBytes.size.toLong(),
                         )
                     }
@@ -2821,7 +2857,16 @@ class RelayDeskViewModel(
             }
             result.onSuccess { attachment ->
                 _pendingTrainerAttachments.update { it + attachment }
-                postInfo("Attached ${attachment.displayName} for AI training.")
+                val note = when {
+                    attachment.isImage -> "Attached image ${attachment.displayName}."
+                    attachment.rawBytes != null && attachment.extractedText.isBlank() ->
+                        "Attached ${attachment.displayName} (native PDF + ${attachment.pdfPreviewBitmaps.size} page preview ready for AI)."
+                    attachment.rawBytes != null ->
+                        "Attached ${attachment.displayName} (${attachment.extractedText.length} chars + native PDF ready)."
+                    else ->
+                        "Attached ${attachment.displayName} (${attachment.extractedText.length} chars parsed)."
+                }
+                postInfo(note)
             }.onFailure { err ->
                 postError(err.toFriendlyMessage("Could not attach file."))
             }
@@ -2903,14 +2948,29 @@ class RelayDeskViewModel(
                 else -> resolveProviderForTask(AiTaskType.PLAYGROUND_RESEARCH)
             }
 
+            val defaultResume = getDefaultResume()
+            val activeResumePdfBytes = if (
+                defaultResume != null &&
+                defaultResume.extractedText.trim().length < 120
+            ) {
+                withContext(Dispatchers.IO) {
+                    PdfResumeExtractor.getResumeBytes(
+                        context = appContext,
+                        fileName = defaultResume.fileName,
+                        cloudBase64 = defaultResume.pdfBase64,
+                    )
+                }
+            } else null
+
             aiService.sendTrainingChatMessage(
                 userMessage = clean,
                 history = historyBefore,
                 training = aiTrainingProfile.value,
-                resume = getDefaultResume(),
+                resume = defaultResume,
                 prefs = preferences.value,
                 selectedProvider = effectiveProvider,
                 attachments = attachments,
+                activeResumePdfBytes = activeResumePdfBytes,
             ).onSuccess { result ->
                 val aiMsg = AiTrainerMessage(
                     id = "ai_${UUID.randomUUID().toString().replace("-", "").take(10)}",
