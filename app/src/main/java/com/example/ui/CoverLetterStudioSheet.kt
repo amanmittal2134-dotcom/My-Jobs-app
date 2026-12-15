@@ -252,7 +252,7 @@ fun CoverLetterStudioSheet(
                 }
             }
 
-            // AI Engine Switcher when external AI providers are connected
+            // AI Engine Switcher — Firebase AI Logic is always primary & first
             if (enabledAiProviders.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -260,6 +260,17 @@ fun CoverLetterStudioSheet(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    FilterChip(
+                        selected = state.selectedEngineId == BUILT_IN_FIREBASE_AI_ID,
+                        onClick = { onSelectEngine(BUILT_IN_FIREBASE_AI_ID) },
+                        leadingIcon = if (state.selectedEngineId == BUILT_IN_FIREBASE_AI_ID) {
+                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                        } else {
+                            { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp)) }
+                        },
+                        label = { Text("Firebase AI Logic") },
+                        modifier = Modifier.testTag("cover_letter_engine_firebase"),
+                    )
                     enabledAiProviders.forEach { provider ->
                         val selected = state.selectedEngineId == provider.id
                         FilterChip(
@@ -272,15 +283,6 @@ fun CoverLetterStudioSheet(
                             modifier = Modifier.testTag("cover_letter_engine_${provider.id}"),
                         )
                     }
-                    FilterChip(
-                        selected = state.selectedEngineId == BUILT_IN_FIREBASE_AI_ID,
-                        onClick = { onSelectEngine(BUILT_IN_FIREBASE_AI_ID) },
-                        leadingIcon = if (state.selectedEngineId == BUILT_IN_FIREBASE_AI_ID) {
-                            { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(15.dp)) }
-                        } else null,
-                        label = { Text("Firebase AI") },
-                        modifier = Modifier.testTag("cover_letter_engine_firebase"),
-                    )
                 }
             }
 
@@ -438,6 +440,7 @@ fun CoverLetterStudioSheet(
                                             append(selectedLead.companyName.ifBlank { "Company TBD" })
                                             if (selectedLead.location.isNotBlank()) append(" · ${selectedLead.location}")
                                             if (selectedLead.experience.isNotBlank()) append(" · ${selectedLead.experience}")
+                                            if (selectedLead.salaryText.isNotBlank()) append(" · ${selectedLead.salaryText}")
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,

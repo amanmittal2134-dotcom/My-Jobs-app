@@ -32,6 +32,11 @@ data class ApifyRunResult(
     val items: List<JSONObject>,
     val usedAccountId: String,
     val failoverNotes: List<String> = emptyList(),
+    val nextPage: Int = 2,
+    val nextOffset: Int = items.size,
+    val newFingerprints: List<String> = emptyList(),
+    val skippedDuplicateCount: Int = 0,
+    val isContinuation: Boolean = false,
 )
 
 data class GoogleSnippetResult(
@@ -130,7 +135,8 @@ class ApifyService {
     }
 
     /**
-     * Runs an Apify Actor with automatic mid-run failover across backup accounts when HTTP 402/403/429 quota limits hit.
+     * Runs an Apify Actor with automatic mid-run failover across backup accounts when HTTP 402/403/429 quota limits hit,
+     * and continues cleanly from [previousCursor] when repeating the same Location + Role + Sort search.
      */
     suspend fun runCampaignActorWithFailover(
         accounts: List<ApifyAccount>,
@@ -138,6 +144,8 @@ class ApifyService {
         form: CampaignFormState,
         aiRewrittenQuery: String? = null,
         customPayloadOverride: JSONObject? = null,
+        previousCursor: ScrapeCursorState? = null,
+        existingLeadFingerprints: Set<String> = emptySet(),
         onAccountOutOfCredits: suspend (String) -> Unit,
         onActiveAccountSwitched: suspend (String) -> Unit,
     ): Result<ApifyRunResult> = withContext(Dispatchers.IO) {
@@ -161,9 +169,15 @@ class ApifyService {
                 form = form.copy(sortBy = SortOption.DATE, scrapeLimit = latestLimit),
                 aiRewrittenQuery = aiRewrittenQuery,
                 customPayloadOverride = customPayloadOverride,
+                previousCursor = previousCursor,
+                existingLeadFingerprints = existingLeadFingerprints,
                 onAccountOutOfCredits = onAccountOutOfCredits,
                 onActiveAccountSwitched = onActiveAccountSwitched,
             ).getOrElse { return@withContext Result.failure(it) }
+
+            val combinedKnown = existingLeadFingerprints +
+                previousCursor?.seenKeys.orEmpty() +
+                latestResult.newFingerprints
 
             val topResult = executeSingleSortCampaign(
                 orderedAccounts = orderedAccounts,
@@ -171,11 +185,16 @@ class ApifyService {
                 form = form.copy(sortBy = SortOption.TOP_MATCH, scrapeLimit = topLimit),
                 aiRewrittenQuery = aiRewrittenQuery,
                 customPayloadOverride = customPayloadOverride,
+                previousCursor = previousCursor,
+                existingLeadFingerprints = combinedKnown,
                 onAccountOutOfCredits = onAccountOutOfCredits,
                 onActiveAccountSwitched = onActiveAccountSwitched,
             ).getOrElse { return@withContext Result.failure(it) }
 
             val mergedItems = deduplicateApifyItems(latestResult.items + topResult.items).take(form.scrapeLimit)
+            val mergedPrints = mergedItems.map { ScrapeCursorStore.extractItemFingerprint(it) }.filter { it.isNotBlank() }
+            val startOff = previousCursor?.nextOffset ?: 0
+            val startPage = previousCursor?.nextPage ?: 1
             val combinedNotes = (latestResult.failoverNotes + topResult.failoverNotes +
                 "Combined Latest (${latestResult.items.size}) + Top Matched (${topResult.items.size})")
                 .distinct()
@@ -185,6 +204,11 @@ class ApifyService {
                     items = mergedItems,
                     usedAccountId = topResult.usedAccountId,
                     failoverNotes = combinedNotes,
+                    nextPage = startPage + 1,
+                    nextOffset = startOff + mergedItems.size,
+                    newFingerprints = mergedPrints,
+                    skippedDuplicateCount = latestResult.skippedDuplicateCount + topResult.skippedDuplicateCount,
+                    isContinuation = previousCursor?.hasProgress == true,
                 )
             )
         }
@@ -195,6 +219,8 @@ class ApifyService {
             form = form,
             aiRewrittenQuery = aiRewrittenQuery,
             customPayloadOverride = customPayloadOverride,
+            previousCursor = previousCursor,
+            existingLeadFingerprints = existingLeadFingerprints,
             onAccountOutOfCredits = onAccountOutOfCredits,
             onActiveAccountSwitched = onActiveAccountSwitched,
         )
@@ -206,59 +232,135 @@ class ApifyService {
         form: CampaignFormState,
         aiRewrittenQuery: String?,
         customPayloadOverride: JSONObject?,
+        previousCursor: ScrapeCursorState?,
+        existingLeadFingerprints: Set<String>,
         onAccountOutOfCredits: suspend (String) -> Unit,
         onActiveAccountSwitched: suspend (String) -> Unit,
     ): Result<ApifyRunResult> {
-        val baseInput = buildCampaignInputPayload(form, aiRewrittenQuery)
-        val inputJson = mergeCustomPayload(baseInput, customPayloadOverride)
+        val startPage = previousCursor?.nextPage?.coerceAtLeast(1) ?: 1
+        val startOffset = previousCursor?.nextOffset?.coerceAtLeast(0) ?: 0
+        val isContinuation = previousCursor?.hasProgress == true
+        val knownFingerprints = LinkedHashSet<String>(existingLeadFingerprints.size + (previousCursor?.seenKeys?.size ?: 0)).apply {
+            addAll(existingLeadFingerprints)
+            previousCursor?.seenKeys?.forEach { if (it.isNotBlank()) add(it) }
+        }
+
         val failoverNotes = mutableListOf<String>()
 
-        for ((index, account) in orderedAccounts.withIndex()) {
-            try {
-                if (index > 0) {
-                    onActiveAccountSwitched(account.id)
-                    failoverNotes.add("Switched to backup Apify account: ${account.label}")
+        suspend fun runWithFailoverOnce(
+            pageNumber: Int,
+            offset: Int,
+            limitOverride: Int? = null,
+        ): Triple<String, List<JSONObject>, ApifyAccount> {
+            val baseInput = buildCampaignInputPayload(
+                form = form,
+                aiRewrittenQuery = aiRewrittenQuery,
+                pageNumber = pageNumber,
+                startOffset = offset,
+                itemLimitOverride = limitOverride,
+            )
+            val inputJson = mergeCustomPayload(baseInput, customPayloadOverride)
+            for ((index, account) in orderedAccounts.withIndex()) {
+                try {
+                    if (index > 0) {
+                        onActiveAccountSwitched(account.id)
+                        failoverNotes.add("Switched to backup Apify account: ${account.label}")
+                    }
+                    val result = executeActorRun(account.token, actorId, inputJson, maxWaitSeconds = 95)
+                    return Triple(result.first, result.second, account)
+                } catch (quota: ApifyQuotaException) {
+                    Log.w(TAG, "Apify account ${account.label} hit quota limit: ${quota.message}")
+                    onAccountOutOfCredits(account.id)
+                    failoverNotes.add("${account.label} ran out of credits — failing over.")
                 }
-                val result = executeActorRun(account.token, actorId, inputJson, maxWaitSeconds = 95)
-                return Result.success(
-                    ApifyRunResult(
-                        runId = result.first,
-                        items = result.second,
-                        usedAccountId = account.id,
-                        failoverNotes = failoverNotes,
-                    )
-                )
-            } catch (quota: ApifyQuotaException) {
-                Log.w(TAG, "Apify account ${account.label} hit quota limit: ${quota.message}")
-                onAccountOutOfCredits(account.id)
-                failoverNotes.add("${account.label} ran out of credits — failing over.")
-            } catch (e: Exception) {
-                return Result.failure(e)
             }
+            throw Exception("All configured Apify accounts are out of credits. Add or top up an account in Settings.")
         }
-        return Result.failure(Exception("All configured Apify accounts are out of credits. Add or top up an account in Settings."))
+
+        return try {
+            val (firstRunId, rawFirst, accountUsed) = runWithFailoverOnce(
+                pageNumber = startPage,
+                offset = startOffset,
+            )
+            val firstPartition = partitionFreshItems(rawFirst, knownFingerprints)
+            var finalRunId = firstRunId
+            var freshItems = firstPartition.freshItems
+            var skippedDups = firstPartition.skippedCount
+
+            // Fallback when continuing a search on an Apify Actor that ignores page_number/start and re-returns Page 1:
+            // expand fetch window to (startOffset + scrapeLimit) and slice only unseen items beyond previous runs.
+            val minAcceptableFresh = minOf(form.scrapeLimit, 3).coerceAtLeast(1)
+            if (isContinuation && rawFirst.isNotEmpty() && freshItems.size < minAcceptableFresh) {
+                val expandedWindow = (startOffset + form.scrapeLimit + 10).coerceIn(form.scrapeLimit, 150)
+                if (expandedWindow > form.scrapeLimit) {
+                    val (deepRunId, rawDeep, _) = runWithFailoverOnce(
+                        pageNumber = 1,
+                        offset = 0,
+                        limitOverride = expandedWindow,
+                    )
+                    val deepPartition = partitionFreshItems(rawDeep, knownFingerprints)
+                    if (deepPartition.freshItems.size > freshItems.size) {
+                        finalRunId = deepRunId
+                        freshItems = deepPartition.freshItems
+                        skippedDups = deepPartition.skippedCount
+                        failoverNotes.add("Continued past $startOffset previous items via deep window")
+                    }
+                }
+            } else if (isContinuation) {
+                failoverNotes.add("Continued from page $startPage (#${startOffset + 1}+)")
+            }
+
+            val limitedFresh = freshItems.take(form.scrapeLimit)
+            val newFingerprints = limitedFresh.map { ScrapeCursorStore.extractItemFingerprint(it) }
+                .filter { it.isNotBlank() }
+
+            val batchAdvance = limitedFresh.size.coerceAtLeast(if (rawFirst.isNotEmpty()) form.scrapeLimit else 0)
+            val pagesUsed = ((batchAdvance + form.scrapeLimit.coerceAtLeast(1) - 1) / form.scrapeLimit.coerceAtLeast(1)).coerceAtLeast(1)
+
+            Result.success(
+                ApifyRunResult(
+                    runId = finalRunId,
+                    items = limitedFresh,
+                    usedAccountId = accountUsed.id,
+                    failoverNotes = failoverNotes.distinct(),
+                    nextPage = startPage + pagesUsed,
+                    nextOffset = startOffset + limitedFresh.size,
+                    newFingerprints = newFingerprints,
+                    skippedDuplicateCount = skippedDups,
+                    isContinuation = isContinuation,
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
-    private fun deduplicateApifyItems(items: List<JSONObject>): List<JSONObject> {
-        val seen = LinkedHashSet<String>()
-        val unique = mutableListOf<JSONObject>()
-        items.forEach { item ->
-            val key = listOf(
-                item.optString("post_url"),
-                item.optString("postUrl"),
-                item.optString("jobUrl"),
-                item.optString("url"),
-                item.optString("linkedinUrl"),
-                item.optString("id"),
-            ).firstOrNull { it.isNotBlank() }?.trim()?.lowercase()
-                ?: (item.optString("text").ifBlank { item.optString("description") }
-                    .trim().lowercase().take(120))
-            if (key.isBlank() || seen.add(key)) {
-                unique.add(item)
+    internal data class FreshPartitionResult(
+        val freshItems: List<JSONObject>,
+        val skippedCount: Int,
+    )
+
+    internal fun partitionFreshItems(
+        rawItems: List<JSONObject>,
+        alreadySeenFingerprints: Set<String>,
+    ): FreshPartitionResult {
+        val batchSeen = LinkedHashSet<String>()
+        val fresh = mutableListOf<JSONObject>()
+        var skipped = 0
+        rawItems.forEach { item ->
+            val fp = ScrapeCursorStore.extractItemFingerprint(item)
+            val isDuplicate = fp.isNotBlank() && (fp in alreadySeenFingerprints || !batchSeen.add(fp))
+            if (isDuplicate) {
+                skipped++
+            } else {
+                fresh.add(item)
             }
         }
-        return unique
+        return FreshPartitionResult(freshItems = fresh, skippedCount = skipped)
     }
+
+    private fun deduplicateApifyItems(items: List<JSONObject>): List<JSONObject> =
+        partitionFreshItems(items, emptySet()).freshItems
 
     /**
      * Runs a single lightweight Google snippet query (max 5 results, 1 page, never full site crawl) with failover.
@@ -468,69 +570,90 @@ class ApifyService {
     fun buildCampaignInputPayload(
         form: CampaignFormState,
         aiRewrittenQuery: String? = null,
+        pageNumber: Int = 1,
+        startOffset: Int = 0,
+        itemLimitOverride: Int? = null,
     ): JSONObject {
         val titles = aiRewrittenQuery?.trim().orEmpty().ifBlank {
-            form.jobTitles.trim().ifBlank { "Software Engineer" }
+            form.jobTitles.trim().ifBlank { "UI/UX Designer" }
         }
         val location = form.location.trim().ifBlank { "India" }
         val sortParam = if (form.sortBy == SortOption.DATE) "date" else "relevance"
         val linkedInSortType = if (form.sortBy == SortOption.DATE) "date_posted" else "relevance"
+        val effectivePage = pageNumber.coerceAtLeast(1)
+        val effectiveOffset = startOffset.coerceAtLeast(0)
+        val effectiveLimit = (itemLimitOverride ?: form.scrapeLimit).coerceIn(1, 200)
 
         return when (form.source) {
             JobSourcePlatform.LINKEDIN_POSTS -> {
-                val expanded = if (!aiRewrittenQuery.isNullOrBlank()) {
+                val query = if (!aiRewrittenQuery.isNullOrBlank()) {
                     aiRewrittenQuery.trim()
                 } else {
-                    ApifyNormalizer.buildExpandedLinkedInPostsQuery(titles, location, form.experienceLevel)
+                    ApifyNormalizer.buildApifyPostSearchQuery(titles, location)
                 }
                 JSONObject().apply {
-                    put("keyword", expanded)
-                    put("keywords", expanded)
-                    put("searchQuery", expanded)
-                    // apimaestro/linkedin-posts-search-scraper-no-cookies uses sort_type + date_filter
+                    put("keyword", query)
+                    put("keywords", query)
+                    put("searchQuery", query)
+                    // apimaestro/linkedin-posts-search-scraper-no-cookies uses sort_type, date_filter, page_number & limit
                     put("sort_type", linkedInSortType)
                     put("sortBy", sortParam)
                     form.postDateFilter.apifyValue?.let { put("date_filter", it) }
-                    put("maxResults", form.scrapeLimit)
-                    put("limit", form.scrapeLimit)
+                    put("page_number", effectivePage)
+                    put("page", effectivePage)
+                    put("startPage", effectivePage)
+                    if (effectiveOffset > 0) put("offset", effectiveOffset)
+                    put("maxResults", effectiveLimit)
+                    put("limit", effectiveLimit)
                 }
             }
             JobSourcePlatform.LINKEDIN_JOBS -> {
                 val resolvedLoc = ApifyNormalizer.primarySearchLocation(location)
+                val liJobsUrl = ApifyNormalizer.buildLinkedInJobsSearchUrl(titles, location, form.sortBy, effectiveOffset)
                 JSONObject().apply {
                     put("title", titles)
                     put("keywords", titles)
                     put("location", resolvedLoc)
                     put("experienceLevel", form.experienceLevel)
                     put("sortBy", sortParam)
-                    put("rows", form.scrapeLimit)
-                    put("maxItems", form.scrapeLimit)
+                    put("page", effectivePage)
+                    if (effectiveOffset > 0) {
+                        put("offset", effectiveOffset)
+                        put("start", effectiveOffset)
+                    }
+                    put("rows", effectiveLimit)
+                    put("maxItems", effectiveLimit)
+                    put("urls", JSONArray().put(liJobsUrl))
+                    put("startUrls", JSONArray().put(JSONObject().put("url", liJobsUrl)))
                 }
             }
             JobSourcePlatform.NAUKRI_JOBS -> {
                 val resolvedLoc = ApifyNormalizer.primarySearchLocation(location)
-                val naukriUrl = ApifyNormalizer.buildNaukriSearchUrl(titles, location, form.experienceLevel, form.sortBy)
+                val naukriUrl = ApifyNormalizer.buildNaukriSearchUrl(titles, location, form.experienceLevel, form.sortBy, page = effectivePage)
                 JSONObject().apply {
                     put("keyword", titles)
                     put("keywords", titles)
                     put("location", resolvedLoc)
                     put("experience", form.experienceLevel)
                     put("sortBy", sortParam)
-                    put("maxItems", form.scrapeLimit)
-                    put("limit", form.scrapeLimit)
+                    put("page", effectivePage)
+                    if (effectiveOffset > 0) put("offset", effectiveOffset)
+                    put("maxItems", effectiveLimit)
+                    put("limit", effectiveLimit)
                     put("startUrls", JSONArray().put(JSONObject().put("url", naukriUrl)))
                 }
             }
             JobSourcePlatform.INDEED_JOBS -> {
                 val resolvedLoc = ApifyNormalizer.primarySearchLocation(location)
-                val indeedUrl = ApifyNormalizer.buildIndeedSearchUrl(titles, location, form.sortBy)
+                val indeedUrl = ApifyNormalizer.buildIndeedSearchUrl(titles, location, form.sortBy, startOffset = effectiveOffset)
                 val countryCode = if (ApifyNormalizer.isIndianLocation(location)) "IN" else "US"
                 JSONObject().apply {
                     put("position", titles)
                     put("country", countryCode)
                     put("location", resolvedLoc)
-                    put("maxItems", form.scrapeLimit)
+                    put("maxItems", effectiveLimit)
                     put("sortBy", sortParam)
+                    if (effectiveOffset > 0) put("offset", effectiveOffset)
                     put("parseCompanyDetails", true)
                     put("saveOnlyUniqueItems", true)
                     put("followApplyRedirects", false)

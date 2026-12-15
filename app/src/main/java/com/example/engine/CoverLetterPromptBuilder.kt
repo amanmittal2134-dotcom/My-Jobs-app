@@ -154,8 +154,10 @@ object CoverLetterPromptBuilder {
             - Company: $companyLabel
             - Location: ${lead.location.ifBlank { "Not specified" }}
             - Experience: ${lead.experience.ifBlank { "Not specified" }}
+            ${if (lead.salaryText.isNotBlank()) "- Salary / Compensation: ${lead.salaryText}" else ""}
             - Contact Name: ${lead.contactName.ifBlank { "Hiring Team" }}
             - Contact Email: ${lead.contactEmail.ifBlank { "Not listed (application outreach)" }}
+            ${if (lead.bestExternalLink.isNotBlank()) "- Posting / Apply Link: ${lead.bestExternalLink}" else ""}
             - Detected Job Skills: $skillsText
             - Job Description:
             ${jobDesc.ifBlank { "No full description text captured; tailor using role title, company, location, and detected skills." }}

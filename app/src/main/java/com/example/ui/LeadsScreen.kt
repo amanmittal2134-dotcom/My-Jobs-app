@@ -1425,6 +1425,7 @@ private fun SendLeadEmailModal(
                     },
                     enabled = !isAiBusy,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.testTag("send_modal_ai_tailor_button"),
                 ) {
                     if (isAiBusy) {
                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)

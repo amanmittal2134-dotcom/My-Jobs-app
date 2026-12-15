@@ -56,6 +56,8 @@ import com.example.engine.KanbanCsvExporter
 import com.example.engine.McpToolInfo
 import com.example.engine.PdfResumeExtractor
 import com.example.engine.RelayDeskAiService
+import com.example.engine.ScrapeCursorState
+import com.example.engine.ScrapeCursorStore
 import com.example.engine.ZohoMailService
 import com.example.security.LocalSecretBundle
 import com.example.security.LocalSecretStore
@@ -205,8 +207,25 @@ class RelayDeskViewModel(
 
     // --- UI WORKSPACE STATES ---
 
+    private val scrapeCursorStore = ScrapeCursorStore(appContext)
+    private val _cursorRevision = MutableStateFlow(0)
+
     private val _campaignForm = MutableStateFlow(CampaignFormState())
     val campaignForm: StateFlow<CampaignFormState> = _campaignForm.asStateFlow()
+
+    val activeCampaignCursor: StateFlow<ScrapeCursorState?> = combine(
+        _campaignForm,
+        preferences,
+        _cursorRevision,
+    ) { form, prefs, _ ->
+        val actorId = resolveActorIdFor(form.source, prefs)
+        val sig = ScrapeCursorStore.buildSignature(form, actorId)
+        scrapeCursorStore.getCursor(sig)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        initialValue = null,
+    )
 
     private val _isCampaignRunning = MutableStateFlow(false)
     val isCampaignRunning: StateFlow<Boolean> = _isCampaignRunning.asStateFlow()
@@ -605,10 +624,27 @@ class RelayDeskViewModel(
         }
     }
 
+    fun resetActiveCampaignCursor() {
+        val form = _campaignForm.value
+        val actorId = resolveActorIdFor(form.source, preferences.value)
+        val sig = ScrapeCursorStore.buildSignature(form, actorId)
+        scrapeCursorStore.resetCursor(sig)
+        _cursorRevision.update { it + 1 }
+        postInfo("Scrape progress reset — next run starts fresh from Page 1.")
+    }
+
+    private fun resolveActorIdFor(source: JobSourcePlatform, prefs: WorkspacePreferences): String = when (source) {
+        JobSourcePlatform.LINKEDIN_POSTS -> prefs.linkedinPostsActorId
+        JobSourcePlatform.LINKEDIN_JOBS -> prefs.linkedinJobsActorId
+        JobSourcePlatform.NAUKRI_JOBS -> prefs.naukriJobsActorId
+        JobSourcePlatform.INDEED_JOBS -> prefs.indeedJobsActorId
+        JobSourcePlatform.DIRECT_LOOKUP -> prefs.googleSearchActorId
+    }
+
     fun launchCampaign() {
         val form = _campaignForm.value
         if (form.jobTitles.isBlank()) {
-            postError("Enter at least one Job Profile / Title before launching.")
+            postError("Enter a Job / Post Search (e.g. UI/UX Jobs) before scraping.")
             return
         }
         val accounts = secretBundle.value.apifyAccounts
@@ -617,31 +653,31 @@ class RelayDeskViewModel(
             return
         }
         val prefs = preferences.value
-        val actorId = when (form.source) {
-            JobSourcePlatform.LINKEDIN_POSTS -> prefs.linkedinPostsActorId
-            JobSourcePlatform.LINKEDIN_JOBS -> prefs.linkedinJobsActorId
-            JobSourcePlatform.NAUKRI_JOBS -> prefs.naukriJobsActorId
-            JobSourcePlatform.INDEED_JOBS -> prefs.indeedJobsActorId
-            JobSourcePlatform.DIRECT_LOOKUP -> prefs.googleSearchActorId
-        }
+        val actorId = resolveActorIdFor(form.source, prefs)
+        val cursorSignature = ScrapeCursorStore.buildSignature(form, actorId)
+        val previousCursor = scrapeCursorStore.getCursor(cursorSignature)
+        val existingLeadFingerprints = leads.value
+            .mapNotNull { ScrapeCursorStore.extractLeadFingerprint(it).takeIf { fp -> fp.isNotBlank() } }
+            .toSet()
 
         viewModelScope.launch {
             _isCampaignRunning.value = true
             try {
                 val training = aiTrainingProfile.value
                 val defaultResume = getDefaultResume()
-                val hasTrainingGuidance = training.masterInstructions.isNotBlank() ||
+                val hasCustomApifyRules = training.masterInstructions.isNotBlank() ||
                     training.jobFilterPrompt.isNotBlank() ||
-                    training.trainedRules.isNotEmpty() ||
+                    training.trainedRules.isNotEmpty()
+                val hasTrainingGuidance = hasCustomApifyRules ||
                     training.knowledgeBaseText.isNotBlank() ||
                     defaultResume != null
 
-                // 1. LIVE AI QUERY REWRITING & CUSTOM ACTOR JSON PAYLOAD ADAPTATION
+                // 1. ONLY REWRITE QUERY / CUSTOM ACTOR PAYLOAD WHEN USER TAUGHT EXPLICIT APIFY RULES
                 var aiRewrittenQuery: String? = null
                 var aiCustomPayload: JSONObject? = null
                 var aiPlanNote = ""
-                if (hasTrainingGuidance) {
-                    _campaignProgressLabel.value = "Applying trained AI Brain to ${form.source.label} query & Actor JSON..."
+                if (hasCustomApifyRules) {
+                    _campaignProgressLabel.value = "Applying trained AI rules to ${form.source.label} query..."
                     val plannerProvider = resolveProviderForTask(AiTaskType.PROMPT_PARSER)
                     aiService.buildAiApifyRunPlan(
                         actorId = actorId,
@@ -659,19 +695,42 @@ class RelayDeskViewModel(
                     }
                 }
 
-                // 2. RUN APIFY ACTOR WITH AUTOMATIC CREDIT FAILOVER
-                _campaignProgressLabel.value = "Scraping ${form.scrapeLimit} ${form.source.label} via Apify..."
+                // 2. RUN APIFY ACTOR WITH AUTOMATIC CONTINUATION & CREDIT FAILOVER
+                val displayLocation = form.location.ifBlank { "India" }
+                _campaignProgressLabel.value = if (previousCursor?.hasProgress == true) {
+                    "Continuing $displayLocation · ${form.jobTitles} from Page ${previousCursor.nextPage} (#${previousCursor.nextOffset + 1}+)..."
+                } else {
+                    "Scraping $displayLocation · ${form.jobTitles} (${form.sortBy.label})..."
+                }
                 val runResult = apifyService.runCampaignActorWithFailover(
                     accounts = accounts,
                     rawActorId = actorId,
                     form = form,
                     aiRewrittenQuery = aiRewrittenQuery,
                     customPayloadOverride = aiCustomPayload,
+                    previousCursor = previousCursor,
+                    existingLeadFingerprints = existingLeadFingerprints,
                     onAccountOutOfCredits = { accId -> markApifyAccountOutOfCredits(accId) },
                     onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
                 ).getOrElse { err ->
                     postError(err.toFriendlyMessage("Scraper run failed."))
                     return@launch
+                }
+
+                // Advance persistent pagination cursor when items were scraped or already-seen pages were skipped
+                val updatedCursor: ScrapeCursorState? = if (runResult.items.isNotEmpty() || runResult.skippedDuplicateCount > 0) {
+                    val nextCursor = ScrapeCursorStore.advanceCursor(
+                        previous = previousCursor,
+                        signature = cursorSignature,
+                        newFingerprints = runResult.newFingerprints,
+                        requestedBatchSize = form.scrapeLimit.coerceAtLeast(1),
+                        freshReturnedCount = runResult.items.size,
+                    )
+                    scrapeCursorStore.saveCursor(nextCursor)
+                    _cursorRevision.update { it + 1 }
+                    nextCursor
+                } else {
+                    previousCursor
                 }
 
                 val parsedLeads = runResult.items.take(form.scrapeLimit).map { item ->
@@ -681,7 +740,7 @@ class RelayDeskViewModel(
                 // 3. AI POST-SCRAPE LEAD FILTERING & MATCH SCORING (BEFORE GOOGLE CREDITS)
                 var aiFilteredCount = 0
                 val scoredLeads = if (parsedLeads.isNotEmpty() && hasTrainingGuidance) {
-                    _campaignProgressLabel.value = "AI scoring & filtering ${parsedLeads.size} scraped leads against your trained rules..."
+                    _campaignProgressLabel.value = "Scoring ${parsedLeads.size} scraped leads (${form.sortBy.label})..."
                     val filterProvider = resolveProviderForTask(AiTaskType.PROMPT_PARSER)
                     val evals = aiService.filterAndScoreScrapedLeads(
                         leads = parsedLeads,
@@ -694,7 +753,9 @@ class RelayDeskViewModel(
                     val mapped = parsedLeads.mapIndexed { idx, lead ->
                         val ev = evals[idx]
                         if (ev != null) {
-                            val rejected = !ev.keep || (prefs.strictRelevanceFilter && ev.score < 35)
+                            val rejected = (hasCustomApifyRules && !ev.keep) ||
+                                (prefs.strictRelevanceFilter && ev.score < 35) ||
+                                (!ev.keep && ev.score < 20)
                             if (rejected) aiFilteredCount++
                             lead.copy(
                                 aiMatchScore = ev.score,
@@ -716,7 +777,7 @@ class RelayDeskViewModel(
                 val leadsToEnrich = scoredLeads.filter { it.statusEnum != LeadStatus.FILTERED }
                 val aiRejectedLeads = scoredLeads.filter { it.statusEnum == LeadStatus.FILTERED }
 
-                _campaignProgressLabel.value = "Extracting emails, phones, forms & links (${leadsToEnrich.size} kept, $aiFilteredCount AI-filtered)..."
+                _campaignProgressLabel.value = "Extracting emails, phones, forms & links (${leadsToEnrich.size} kept, $aiFilteredCount filtered)..."
                 val latestBundle = secretStore.getBundle()
                 val enriched = contactDiscovery.enrichLeadsCreditEfficiently(
                     rawLeads = leadsToEnrich,
@@ -748,7 +809,15 @@ class RelayDeskViewModel(
                     )
                 }
 
+                val continuationNote = when {
+                    previousCursor?.hasProgress == true && runResult.items.isNotEmpty() ->
+                        "Continued from Page ${previousCursor.nextPage} (+${runResult.items.size} new, ${updatedCursor?.nextOffset ?: runResult.nextOffset} total)"
+                    runResult.skippedDuplicateCount > 0 ->
+                        "Skipped ${runResult.skippedDuplicateCount} already-scraped items"
+                    else -> null
+                }
                 val combinedNote = listOfNotNull(
+                    continuationNote,
                     runResult.failoverNotes.joinToString(" · ").takeIf { it.isNotBlank() },
                     aiPlanNote.takeIf { it.isNotBlank() },
                     if (aiFilteredCount > 0) "$aiFilteredCount filtered by trained AI" else null,
@@ -784,9 +853,16 @@ class RelayDeskViewModel(
                 val readyCount = allFinalLeads.count { it.statusEnum == LeadStatus.READY }
                 val phoneCount = allFinalLeads.count { it.contactPhone.isNotBlank() }
                 val linkCount = allFinalLeads.count { it.bestExternalLink.isNotBlank() }
-                postSuccess(
-                    "Scraped ${summary.jobsScraped} ${form.source.badgeLabel} · $readyCount ready emails · $phoneCount phones · $linkCount links"
-                )
+                if (previousCursor?.hasProgress == true) {
+                    val totalSeen = updatedCursor?.nextOffset ?: runResult.nextOffset
+                    postSuccess(
+                        "Continued from Page ${previousCursor.nextPage}: +${summary.jobsScraped} new ${form.source.badgeLabel} ($totalSeen total) · $readyCount ready emails · $phoneCount phones"
+                    )
+                } else {
+                    postSuccess(
+                        "Scraped ${summary.jobsScraped} ${form.source.badgeLabel} · $readyCount ready emails · $phoneCount phones · $linkCount links"
+                    )
+                }
 
                 if (form.autoSendEnabled && readyCount > 0) {
                     startCooldownQueue(maxEmailsCap = form.maxEmailsCap)
@@ -1170,7 +1246,10 @@ class RelayDeskViewModel(
 
     // --- AI COVER LETTER STUDIO (POWERED BY FIREBASE AI) ---
 
-    fun openCoverLetterGenerator(lead: JobLead? = null) {
+    fun openCoverLetterGenerator(
+        lead: JobLead? = null,
+        autoGenerate: Boolean = lead != null && lead.draftBody.isBlank(),
+    ) {
         val allLeads = leads.value
         val target = lead
             ?: allLeads.firstOrNull { it.statusEnum == LeadStatus.READY && it.jobDescription.isNotBlank() }
@@ -1184,11 +1263,14 @@ class RelayDeskViewModel(
         }
         val bundle = secretBundle.value
         val routedOutreachId = bundle.aiTaskRouting[AiTaskType.OUTREACH_WRITER.name]
-        val defaultEngineId = when {
+        val defaultEngineId = if (
             !routedOutreachId.isNullOrBlank() &&
-                routedOutreachId != BUILT_IN_FIREBASE_AI_ID &&
-                bundle.aiProviders.any { it.id == routedOutreachId && it.enabled && it.apiKey.isNotBlank() } -> routedOutreachId
-            else -> bundle.aiProviders.firstOrNull { it.enabled && it.apiKey.isNotBlank() }?.id ?: BUILT_IN_FIREBASE_AI_ID
+            routedOutreachId != BUILT_IN_FIREBASE_AI_ID &&
+            bundle.aiProviders.any { it.id == routedOutreachId && it.enabled && it.apiKey.isNotBlank() }
+        ) {
+            routedOutreachId
+        } else {
+            BUILT_IN_FIREBASE_AI_ID
         }
         _coverLetterStudioState.update { current ->
             current.copy(
@@ -1205,6 +1287,9 @@ class RelayDeskViewModel(
                 attachResumePdf = hasDefaultResume,
                 generationState = CoverLetterGenerationState.Idle,
             )
+        }
+        if (autoGenerate && target != null) {
+            generateCoverLetterWithFirebaseAi()
         }
     }
 

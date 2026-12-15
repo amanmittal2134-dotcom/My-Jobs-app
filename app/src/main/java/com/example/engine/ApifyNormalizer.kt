@@ -329,6 +329,7 @@ object ApifyNormalizer {
         location: String,
         experience: String,
         sortBy: com.example.data.SortOption,
+        page: Int = 1,
     ): String {
         val roleSlug = jobProfile.trim().ifBlank { "software-engineer" }
             .substringBefore(",")
@@ -351,6 +352,7 @@ object ApifyNormalizer {
         val params = mutableListOf<String>()
         if (minExp != null) params.add("experience=$minExp")
         if (sortBy == com.example.data.SortOption.DATE) params.add("sort=date")
+        if (page > 1) params.add("pageNo=$page")
         val query = if (params.isNotEmpty()) "?${params.joinToString("&")}" else ""
         return "https://www.naukri.com/$path$query"
     }
@@ -362,6 +364,7 @@ object ApifyNormalizer {
         jobProfile: String,
         location: String,
         sortBy: com.example.data.SortOption,
+        startOffset: Int = 0,
     ): String {
         val role = java.net.URLEncoder.encode(jobProfile.trim().ifBlank { "Software Engineer" }, "UTF-8")
         val formattedLoc = primarySearchLocation(location)
@@ -372,7 +375,25 @@ object ApifyNormalizer {
             "https://www.indeed.com"
         }
         val sortParam = if (sortBy == com.example.data.SortOption.DATE) "&sort=date" else ""
-        return "$host/jobs?q=$role&l=$encodedLoc$sortParam"
+        val startParam = if (startOffset > 0) "&start=$startOffset" else ""
+        return "$host/jobs?q=$role&l=$encodedLoc$sortParam$startParam"
+    }
+
+    /**
+     * Builds a real LinkedIn Jobs search URL honoring Location, Role, Sort (DD=Latest, R=Relevance), and pagination offset.
+     */
+    fun buildLinkedInJobsSearchUrl(
+        jobProfile: String,
+        location: String,
+        sortBy: com.example.data.SortOption,
+        startOffset: Int = 0,
+    ): String {
+        val role = java.net.URLEncoder.encode(jobProfile.trim().ifBlank { "UI/UX Designer" }, "UTF-8")
+        val formattedLoc = primarySearchLocation(location)
+        val encodedLoc = java.net.URLEncoder.encode(formattedLoc, "UTF-8")
+        val sortCode = if (sortBy == com.example.data.SortOption.DATE) "DD" else "R"
+        val startParam = if (startOffset > 0) "&start=$startOffset" else ""
+        return "https://www.linkedin.com/jobs/search/?keywords=$role&location=$encodedLoc&sortBy=$sortCode$startParam"
     }
 
     fun extractSkills(text: String): List<String> {
@@ -399,12 +420,17 @@ object ApifyNormalizer {
         targetExperience: String,
     ): Boolean {
         val combined = "$jobTitle $description".lowercase()
-        val targetKeywords = targetTitles.split(",", "/", "|", " ")
+        val rawTokens = targetTitles.split(",", "/", "|", " ")
             .map { it.trim().lowercase() }
-            .filter { it.length >= 2 && it !in setOf("and", "or", "for", "the", "job", "jobs", "in", "role") }
+            .filter { it.length >= 2 && it !in setOf("and", "or", "for", "the", "job", "jobs", "in", "role", "hiring", "open", "openings") }
+            .toMutableList()
 
-        if (targetKeywords.isNotEmpty()) {
-            val anyKeywordMatches = targetKeywords.any { kw -> kw in combined }
+        if ("ui" in rawTokens || "ux" in rawTokens || "ui/ux" in targetTitles.lowercase()) {
+            rawTokens.addAll(listOf("designer", "design", "figma", "product design", "user experience"))
+        }
+
+        if (rawTokens.isNotEmpty()) {
+            val anyKeywordMatches = rawTokens.any { kw -> kw in combined }
             if (!anyKeywordMatches) return false
         }
 
@@ -420,6 +446,46 @@ object ApifyNormalizer {
             return false
         }
         return true
+    }
+
+    /**
+     * Clean, high-recall Location-first LinkedIn Posts keyword query built specifically for Apify
+     * (`apimaestro/linkedin-posts-search-scraper-no-cookies`), matching the manual LinkedIn workflow:
+     * Location first (e.g. "India") + Post Search ("UI/UX Jobs") without restrictive boolean gates
+     * like `"resume"` or `"1-2 years"` that cause LinkedIn to return 0 results.
+     */
+    fun buildApifyPostSearchQuery(
+        jobTitles: String,
+        location: String,
+    ): String {
+        val locTokens = parseLocationHierarchy(location)
+        val primaryLoc = locTokens
+            .sortedBy { if (it.lowercase() in BROAD_COUNTRIES) 1 else 0 }
+            .firstOrNull()
+            ?.replace("\"", "")
+            ?.trim()
+            .orEmpty()
+
+        val roles = jobTitles.split(",", "|", ";")
+            .map { it.trim().replace("\"", "") }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        val rolePart = when {
+            roles.isEmpty() -> "UI/UX Jobs"
+            roles.size == 1 -> roles.first()
+            else -> roles.take(3).joinToString(" OR ")
+        }
+
+        val lowerRole = rolePart.lowercase()
+        val alreadyIndicatesJobsOrHiring = listOf("job", "jobs", "hiring", "opening", "openings", "intern", "vacancy", "career")
+            .any { it in lowerRole }
+
+        return listOfNotNull(
+            primaryLoc.takeIf { it.isNotBlank() && it.lowercase() !in lowerRole },
+            rolePart,
+            if (!alreadyIndicatesJobsOrHiring) "hiring" else null,
+        ).joinToString(" ").trim()
     }
 
     /**
@@ -466,7 +532,7 @@ object ApifyNormalizer {
         experience: String,
         sortBy: com.example.data.SortOption,
     ): String {
-        val q = buildExpandedLinkedInPostsQuery(jobTitles, location, experience)
+        val q = buildApifyPostSearchQuery(jobTitles, location)
         val encoded = java.net.URLEncoder.encode(q, "UTF-8")
         val sortParam = if (sortBy == com.example.data.SortOption.DATE) "%22date_posted%22" else "%22relevance%22"
         return "https://www.linkedin.com/search/results/content/?keywords=$encoded&sortBy=$sortParam"

@@ -553,6 +553,7 @@ private fun HomeTabHost(
     val campaignForm by viewModel.campaignForm.collectAsStateWithLifecycle()
     val isCampaignRunning by viewModel.isCampaignRunning.collectAsStateWithLifecycle()
     val campaignProgressLabel by viewModel.campaignProgressLabel.collectAsStateWithLifecycle()
+    val activeCampaignCursor by viewModel.activeCampaignCursor.collectAsStateWithLifecycle()
     val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
     val lastCreditSummary by viewModel.lastCreditSummary.collectAsStateWithLifecycle()
     val queueState by viewModel.queueState.collectAsStateWithLifecycle()
@@ -585,9 +586,11 @@ private fun HomeTabHost(
         activeApifyLabel = activeApify?.label,
         zohoConnected = secretBundle.zohoCredentials.isReadyToSend,
         zohoLiveStatus = zohoInboxLiveStatus,
+        activeCampaignCursor = activeCampaignCursor,
         onUpdateForm = viewModel::updateCampaignForm,
         onAutoFillPrompt = viewModel::autoFillCampaignFromPrompt,
         onLaunchCampaign = viewModel::launchCampaign,
+        onResetCampaignCursor = viewModel::resetActiveCampaignCursor,
         onToggleQueuePause = viewModel::toggleQueuePauseResume,
         onComposeQuickEmail = onComposeQuickEmail,
         onOpenCoverLetterStudio = { viewModel.openCoverLetterGenerator(null) },

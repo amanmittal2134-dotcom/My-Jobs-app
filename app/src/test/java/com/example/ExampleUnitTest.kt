@@ -465,6 +465,8 @@ class ExampleUnitTest {
       experience = "3-5 years",
       contactName = "Riya Sharma",
       contactEmail = "riya@cred.club",
+      applicationLink = "https://careers.cred.club/jobs/compose",
+      salaryText = "₹28 - 36 LPA",
       detectedSkills = listOf("Jetpack Compose", "Kotlin Coroutines", "Material 3"),
       jobDescription = "Looking for a mobile engineer to build fluid Material 3 payment flows using Jetpack Compose and Kotlin Coroutines.",
       sourcePlatform = com.example.data.JobSourcePlatform.LINKEDIN_JOBS.name,
@@ -498,6 +500,8 @@ class ExampleUnitTest {
     )
     assertTrue(prompt.contains("Senior Jetpack Compose Engineer"))
     assertTrue(prompt.contains("CRED"))
+    assertTrue(prompt.contains("₹28 - 36 LPA"))
+    assertTrue(prompt.contains("https://careers.cred.club/jobs/compose"))
     assertTrue(prompt.contains("Material 3 payment flows"))
     assertTrue(prompt.contains("Technical Deep-Dive"))
     assertTrue(prompt.contains("130–185 words"))
@@ -1170,5 +1174,101 @@ class ExampleUnitTest {
       "Line 1\nLine 2",
       com.example.engine.MultiAiClient.extractOpenAiReplyFromPayload(arrayContent)
     )
+  }
+
+  @Test
+  fun apifyLocationFirstSearchAndCursorContinuationWork() {
+    // 1. Location-first clean post search queries (high recall, zero forced "resume"/"1-2 years" noise)
+    assertEquals(
+      "India UI/UX Jobs",
+      com.example.engine.ApifyNormalizer.buildApifyPostSearchQuery("UI/UX Jobs", "India")
+    )
+    assertEquals(
+      "Bengaluru Android Developer hiring",
+      com.example.engine.ApifyNormalizer.buildApifyPostSearchQuery("Android Developer", "India, Bengaluru")
+    )
+    val multiRoleQuery = com.example.engine.ApifyNormalizer.buildApifyPostSearchQuery(
+      "UI/UX Designer, Product Designer",
+      "India, Bengaluru"
+    )
+    assertTrue(multiRoleQuery.startsWith("Bengaluru UI/UX Designer OR Product Designer"))
+    assertFalse(multiRoleQuery.contains("resume"))
+    assertFalse(multiRoleQuery.contains("1-2 years"))
+
+    // 2. Paginated search URLs for LinkedIn Jobs, Naukri, and Indeed
+    val liJobsPage2 = com.example.engine.ApifyNormalizer.buildLinkedInJobsSearchUrl(
+      jobProfile = "UI/UX Jobs",
+      location = "India",
+      sortBy = com.example.data.SortOption.TOP_MATCH,
+      startOffset = 25,
+    )
+    assertTrue(liJobsPage2.contains("sortBy=R"))
+    assertTrue(liJobsPage2.contains("start=25"))
+
+    val naukriPage2 = com.example.engine.ApifyNormalizer.buildNaukriSearchUrl(
+      jobProfile = "UI/UX Jobs",
+      location = "India",
+      experience = "1-2 years",
+      sortBy = com.example.data.SortOption.DATE,
+      page = 2,
+    )
+    assertTrue(naukriPage2.contains("pageNo=2"))
+    assertTrue(naukriPage2.contains("sort=date"))
+
+    val indeedOffset20 = com.example.engine.ApifyNormalizer.buildIndeedSearchUrl(
+      jobProfile = "UI/UX Jobs",
+      location = "India",
+      sortBy = com.example.data.SortOption.DATE,
+      startOffset = 20,
+    )
+    assertTrue(indeedOffset20.contains("&start=20"))
+
+    // 3. ScrapeCursorStore canonical signature, tracking-stripped URL fingerprint, and page progression
+    val form1 = com.example.data.CampaignFormState(
+      source = com.example.data.JobSourcePlatform.LINKEDIN_POSTS,
+      location = "  India  ",
+      jobTitles = "UI/UX  Jobs",
+      sortBy = com.example.data.SortOption.TOP_MATCH,
+    )
+    val form1Repeated = form1.copy(location = "india", jobTitles = "ui/ux jobs")
+    val formLatest = form1.copy(sortBy = com.example.data.SortOption.DATE)
+    val sig1 = com.example.engine.ScrapeCursorStore.buildSignature(form1, "apimaestro/linkedin-posts-search-scraper-no-cookies")
+    val sig1Repeat = com.example.engine.ScrapeCursorStore.buildSignature(form1Repeated, "apimaestro~linkedin-posts-search-scraper-no-cookies")
+    val sigLatest = com.example.engine.ScrapeCursorStore.buildSignature(formLatest, "apimaestro~linkedin-posts-search-scraper-no-cookies")
+    assertEquals(sig1, sig1Repeat)
+    assertNotEquals(sig1, sigLatest)
+
+    // Tracking query stripping keeps critical job ID params
+    assertEquals(
+      "https://www.linkedin.com/feed/update/urn:li:activity:123",
+      com.example.engine.ScrapeCursorStore.normalizeUrlOrId("https://www.linkedin.com/feed/update/urn:li:activity:123/?utm_source=share&trk=public_post")
+    )
+    assertEquals(
+      "https://in.indeed.com/viewjob?jk=abc987",
+      com.example.engine.ScrapeCursorStore.normalizeUrlOrId("https://in.indeed.com/viewjob?jk=abc987&from=serp&vjs=3")
+    )
+
+    // Multi-run continuation: Page 1 (0) -> Page 2 (20) -> Page 3 (40)
+    val afterRun1 = com.example.engine.ScrapeCursorStore.advanceCursor(
+      previous = null,
+      signature = sig1,
+      newFingerprints = (1..20).map { "https://www.linkedin.com/feed/update/$it" },
+      requestedBatchSize = 20,
+      freshReturnedCount = 20,
+    )
+    assertEquals(2, afterRun1.nextPage)
+    assertEquals(20, afterRun1.nextOffset)
+    assertEquals(20, afterRun1.seenKeys.size)
+
+    val afterRun2 = com.example.engine.ScrapeCursorStore.advanceCursor(
+      previous = afterRun1,
+      signature = sig1,
+      newFingerprints = (19..40).map { "https://www.linkedin.com/feed/update/$it" },
+      requestedBatchSize = 20,
+      freshReturnedCount = 20,
+    )
+    assertEquals(3, afterRun2.nextPage)
+    assertEquals(40, afterRun2.nextOffset)
+    assertEquals(40, afterRun2.seenKeys.size)
   }
 }

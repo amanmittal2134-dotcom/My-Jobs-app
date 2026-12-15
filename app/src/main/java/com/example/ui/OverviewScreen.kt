@@ -44,6 +44,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AssistChip
@@ -94,6 +95,7 @@ import com.example.data.SortOption
 import com.example.data.WorkspacePreferences
 import com.example.data.ZohoInboxLiveStatus
 import com.example.engine.ApifyNormalizer
+import com.example.engine.ScrapeCursorState
 import com.example.security.NetworkSecurityValidator
 import com.example.ui.theme.FrostedGlassTile
 import com.example.ui.theme.LocalDesignTokens
@@ -129,9 +131,11 @@ fun OverviewScreen(
     activeApifyLabel: String?,
     zohoConnected: Boolean,
     zohoLiveStatus: ZohoInboxLiveStatus,
+    activeCampaignCursor: ScrapeCursorState? = null,
     onUpdateForm: ((CampaignFormState) -> CampaignFormState) -> Unit,
     onAutoFillPrompt: () -> Unit,
     onLaunchCampaign: () -> Unit,
+    onResetCampaignCursor: () -> Unit = {},
     onToggleQueuePause: () -> Unit,
     onComposeQuickEmail: () -> Unit,
     onOpenCoverLetterStudio: () -> Unit,
@@ -408,9 +412,11 @@ fun OverviewScreen(
                     isCampaignRunning = isCampaignRunning,
                     progressLabel = campaignProgressLabel,
                     isAiBusy = isAiBusy,
+                    activeCampaignCursor = activeCampaignCursor,
                     onUpdateForm = onUpdateForm,
                     onAutoFillPrompt = onAutoFillPrompt,
                     onLaunchCampaign = onLaunchCampaign,
+                    onResetCampaignCursor = onResetCampaignCursor,
                 )
             }
         }
@@ -631,45 +637,360 @@ private fun CampaignLauncherCard(
     isCampaignRunning: Boolean,
     progressLabel: String,
     isAiBusy: Boolean,
+    activeCampaignCursor: ScrapeCursorState?,
     onUpdateForm: ((CampaignFormState) -> CampaignFormState) -> Unit,
     onAutoFillPrompt: () -> Unit,
     onLaunchCampaign: () -> Unit,
+    onResetCampaignCursor: () -> Unit,
 ) {
     val tokens = LocalDesignTokens.current
     val context = LocalContext.current
-    RelayCard(verticalSpacing = 12.dp) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            listOf(
-                JobSourcePlatform.LINKEDIN_POSTS,
-                JobSourcePlatform.LINKEDIN_JOBS,
-                JobSourcePlatform.NAUKRI_JOBS,
-                JobSourcePlatform.INDEED_JOBS,
-            ).forEach { src ->
-                FilterChip(
-                    selected = form.source == src,
-                    onClick = { onUpdateForm { it.copy(source = src) } },
-                    shape = tokens.chipShape,
-                    label = {
-                        Text(
-                            text = src.badgeLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                        )
-                    },
-                    modifier = Modifier.testTag("source_chip_${src.name.lowercase()}"),
+    val hasContinuation = activeCampaignCursor?.hasProgress == true
+
+    RelayCard(verticalSpacing = 14.dp) {
+        // STEP 1 · PICK LOCATION
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "1 · Pick Location",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            OutlinedTextField(
+                value = form.location,
+                onValueChange = { v -> onUpdateForm { it.copy(location = v) } },
+                label = { Text("Location(s)") },
+                placeholder = { Text("India, Bengaluru, Delhi NCR, Remote") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("campaign_location_input"),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Place",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                listOf(
+                    "India",
+                    "Delhi NCR, Noida",
+                    "Bengaluru",
+                    "Mumbai",
+                    "Meerut, Uttar Pradesh, India",
+                    "Uttar Pradesh, India",
+                    "Remote",
+                ).forEach { locPreset ->
+                    val shortLabel = when (locPreset) {
+                        "Meerut, Uttar Pradesh, India" -> "Meerut, UP"
+                        "Uttar Pradesh, India" -> "Uttar Pradesh"
+                        else -> locPreset
+                    }
+                    FilterChip(
+                        selected = form.location.equals(locPreset, ignoreCase = true),
+                        onClick = { onUpdateForm { it.copy(location = locPreset) } },
+                        shape = tokens.chipShape,
+                        label = { Text(shortLabel, style = MaterialTheme.typography.labelMedium) },
+                        modifier = Modifier.testTag("campaign_loc_${shortLabel.lowercase().replace(Regex("""[^a-z0-9]+"""), "_")}"),
+                    )
+                }
             }
         }
 
+        // STEP 2 · POST / JOB SEARCH & PLATFORM
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "2 · Post / Job Search",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    JobSourcePlatform.LINKEDIN_POSTS,
+                    JobSourcePlatform.LINKEDIN_JOBS,
+                    JobSourcePlatform.NAUKRI_JOBS,
+                    JobSourcePlatform.INDEED_JOBS,
+                ).forEach { src ->
+                    FilterChip(
+                        selected = form.source == src,
+                        onClick = { onUpdateForm { it.copy(source = src) } },
+                        shape = tokens.chipShape,
+                        label = {
+                            Text(
+                                text = src.badgeLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        },
+                        modifier = Modifier.testTag("source_chip_${src.name.lowercase()}"),
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = form.jobTitles,
+                onValueChange = { v -> onUpdateForm { it.copy(jobTitles = v) } },
+                label = { Text("Post / Job Search") },
+                placeholder = { Text("UI/UX Jobs, Product Designer, Android Developer") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("campaign_job_titles_input"),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Role",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                listOf(
+                    "UI/UX Jobs",
+                    "UI/UX Designer",
+                    "Product Designer",
+                    "Android Developer",
+                    "Frontend Developer",
+                ).forEach { rolePreset ->
+                    FilterChip(
+                        selected = form.jobTitles.equals(rolePreset, ignoreCase = true),
+                        onClick = { onUpdateForm { it.copy(jobTitles = rolePreset) } },
+                        shape = tokens.chipShape,
+                        label = { Text(rolePreset, style = MaterialTheme.typography.labelMedium) },
+                        modifier = Modifier.testTag("campaign_role_${rolePreset.lowercase().replace(Regex("""[^a-z0-9]+"""), "_")}"),
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = form.experienceLevel,
+                onValueChange = { v -> onUpdateForm { it.copy(experienceLevel = v) } },
+                label = { Text("Experience (optional)") },
+                placeholder = { Text("1-2 years") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf("Fresher", "1-2 years", "2-4 years", "5+ years").forEach { exp ->
+                    FilterChip(
+                        selected = form.experienceLevel.equals(exp, ignoreCase = true),
+                        onClick = { onUpdateForm { it.copy(experienceLevel = exp) } },
+                        shape = tokens.chipShape,
+                        label = { Text(exp, style = MaterialTheme.typography.labelMedium) },
+                    )
+                }
+            }
+        }
+
+        // STEP 3 · TOP MATCHED OR LATEST
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "3 · Sort Order",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Sort",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                SortOption.entries.forEach { opt ->
+                    FilterChip(
+                        selected = form.sortBy == opt,
+                        onClick = { onUpdateForm { it.copy(sortBy = opt) } },
+                        shape = tokens.chipShape,
+                        label = { Text(opt.label) },
+                        modifier = Modifier.testTag("campaign_sort_${opt.name.lowercase()}"),
+                    )
+                }
+            }
+            AnimatedVisibility(visible = form.source == JobSourcePlatform.LINKEDIN_POSTS) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Time",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    LinkedInPostDateFilter.entries.forEach { window ->
+                        FilterChip(
+                            selected = form.postDateFilter == window,
+                            onClick = { onUpdateForm { it.copy(postDateFilter = window) } },
+                            shape = tokens.chipShape,
+                            label = { Text(window.label) },
+                            modifier = Modifier.testTag("campaign_date_filter_${window.name.lowercase()}"),
+                        )
+                    }
+                }
+            }
+        }
+
+        // STEP 4 · SCRAPE & AUTO-CONTINUE
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "4 · Scrape & Auto-Continue",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Batch",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                listOf(10, 20, 50, 100).forEach { count ->
+                    FilterChip(
+                        selected = form.scrapeLimit == count,
+                        onClick = { onUpdateForm { it.copy(scrapeLimit = count) } },
+                        shape = tokens.chipShape,
+                        label = { Text("$count jobs") },
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = form.scrapeLimit.toString(),
+                    onValueChange = { raw ->
+                        val n = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
+                        onUpdateForm { it.copy(scrapeLimit = n.coerceIn(0, 100)) }
+                    },
+                    label = { Text("Scrape Count") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = form.maxGoogleLookups.toString(),
+                    onValueChange = { raw ->
+                        val n = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
+                        onUpdateForm { it.copy(maxGoogleLookups = n.coerceIn(0, 100)) }
+                    },
+                    label = { Text("Max Google") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = form.maxEmailsCap.toString(),
+                    onValueChange = { raw ->
+                        val n = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
+                        onUpdateForm { it.copy(maxEmailsCap = n.coerceIn(0, 200)) }
+                    },
+                    label = { Text("Max Emails") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            // Live Auto-Continue status banner when this exact Location + Search + Sort was scraped earlier
+            AnimatedVisibility(visible = hasContinuation && activeCampaignCursor != null) {
+                activeCampaignCursor?.let { cursor ->
+                    FrostedGlassTile(
+                        shape = tokens.innerTileShape,
+                        tintColor = SemanticInfo,
+                        highlighted = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("scrape_continuation_banner"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Schedule,
+                                    contentDescription = "Auto-continue cursor",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "Auto-Continue Active",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "${cursor.nextOffset} scraped so far · next run starts Page ${cursor.nextPage} (#${cursor.nextOffset + 1}+)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            TextButton(
+                                onClick = onResetCampaignCursor,
+                                enabled = !isCampaignRunning,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reset_scrape_cursor_button"),
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Start Fresh")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Optional AI Quick Fill & Live Browser Check Links
         OutlinedTextField(
             value = form.quickPrompt,
             onValueChange = { v -> onUpdateForm { it.copy(quickPrompt = v) } },
-            label = { Text("Quick prompt (optional)") },
-            placeholder = { Text("Find 20 Product Designer roles on Indeed or Naukri in India for 1-2 yrs") },
+            label = { Text("Quick AI prompt (optional)") },
+            placeholder = { Text("e.g. Find 20 UI/UX Jobs in India sorted by Latest") },
             trailingIcon = {
                 TextButton(
                     onClick = onAutoFillPrompt,
@@ -686,212 +1007,12 @@ private fun CampaignLauncherCard(
                 }
             },
             minLines = 1,
-            maxLines = 3,
+            maxLines = 2,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("campaign_quick_prompt_input"),
         )
 
-        OutlinedTextField(
-            value = form.jobTitles,
-            onValueChange = { v -> onUpdateForm { it.copy(jobTitles = v) } },
-            label = { Text("Job Profile / Title(s)") },
-            placeholder = { Text("UI/UX Designer, Product Designer") },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("campaign_job_titles_input"),
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            OutlinedTextField(
-                value = form.location,
-                onValueChange = { v -> onUpdateForm { it.copy(location = v) } },
-                label = { Text("Location(s)") },
-                placeholder = { Text("Meerut, Uttar Pradesh, India") },
-                singleLine = true,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag("campaign_location_input"),
-            )
-            OutlinedTextField(
-                value = form.experienceLevel,
-                onValueChange = { v -> onUpdateForm { it.copy(experienceLevel = v) } },
-                label = { Text("Experience") },
-                placeholder = { Text("1-2 years") },
-                singleLine = true,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        // Quick Location Presets (supports multi-city/state/country hierarchy)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "Place",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            listOf(
-                "India",
-                "Meerut, Uttar Pradesh, India",
-                "Uttar Pradesh, India",
-                "Delhi NCR, Noida",
-                "Bengaluru",
-                "Mumbai",
-                "Remote",
-            ).forEach { locPreset ->
-                val shortLabel = when (locPreset) {
-                    "Meerut, Uttar Pradesh, India" -> "Meerut, UP"
-                    "Uttar Pradesh, India" -> "Uttar Pradesh"
-                    else -> locPreset
-                }
-                FilterChip(
-                    selected = form.location.equals(locPreset, ignoreCase = true),
-                    onClick = { onUpdateForm { it.copy(location = locPreset) } },
-                    shape = tokens.chipShape,
-                    label = { Text(shortLabel, style = MaterialTheme.typography.labelMedium) },
-                    modifier = Modifier.testTag("campaign_loc_${shortLabel.lowercase().replace(Regex("""[^a-z0-9]+"""), "_")}"),
-                )
-            }
-        }
-
-        // Quick Experience Presets
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            listOf("Fresher", "1-2 years", "2-4 years", "5+ years").forEach { exp ->
-                FilterChip(
-                    selected = form.experienceLevel.equals(exp, ignoreCase = true),
-                    onClick = { onUpdateForm { it.copy(experienceLevel = exp) } },
-                    shape = tokens.chipShape,
-                    label = { Text(exp, style = MaterialTheme.typography.labelMedium) },
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "Sort",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            SortOption.entries.forEach { opt ->
-                FilterChip(
-                    selected = form.sortBy == opt,
-                    onClick = { onUpdateForm { it.copy(sortBy = opt) } },
-                    shape = tokens.chipShape,
-                    label = { Text(opt.label) },
-                    modifier = Modifier.testTag("campaign_sort_${opt.name.lowercase()}"),
-                )
-            }
-        }
-
-        AnimatedVisibility(visible = form.source == JobSourcePlatform.LINKEDIN_POSTS) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = "Time",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                LinkedInPostDateFilter.entries.forEach { window ->
-                    FilterChip(
-                        selected = form.postDateFilter == window,
-                        onClick = { onUpdateForm { it.copy(postDateFilter = window) } },
-                        shape = tokens.chipShape,
-                        label = { Text(window.label) },
-                        modifier = Modifier.testTag("campaign_date_filter_${window.name.lowercase()}"),
-                    )
-                }
-            }
-        }
-
-        // How Much to Scrape Quick Presets
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Text(
-                text = "Scrape",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            listOf(10, 20, 50, 100).forEach { count ->
-                FilterChip(
-                    selected = form.scrapeLimit == count,
-                    onClick = { onUpdateForm { it.copy(scrapeLimit = count) } },
-                    shape = tokens.chipShape,
-                    label = { Text("$count jobs") },
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedTextField(
-                value = form.scrapeLimit.toString(),
-                onValueChange = { raw ->
-                    val n = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-                    onUpdateForm { it.copy(scrapeLimit = n.coerceIn(0, 100)) }
-                },
-                label = { Text("Scrape Count") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
-            )
-            OutlinedTextField(
-                value = form.maxGoogleLookups.toString(),
-                onValueChange = { raw ->
-                    val n = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-                    onUpdateForm { it.copy(maxGoogleLookups = n.coerceIn(0, 100)) }
-                },
-                label = { Text("Max Google") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
-            )
-            OutlinedTextField(
-                value = form.maxEmailsCap.toString(),
-                onValueChange = { raw ->
-                    val n = raw.filter { it.isDigit() }.toIntOrNull() ?: 0
-                    onUpdateForm { it.copy(maxEmailsCap = n.coerceIn(0, 200)) }
-                },
-                label = { Text("Max Emails") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        // Direct Live Filtered LinkedIn Posts, Naukri & Indeed Search Links
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -902,7 +1023,7 @@ private fun CampaignLauncherCard(
                 onClick = {
                     val effectiveSort = if (form.sortBy == SortOption.BOTH) SortOption.DATE else form.sortBy
                     val url = ApifyNormalizer.buildLinkedInPostsSearchUrl(
-                        form.jobTitles.ifBlank { "UI/UX Designer" },
+                        form.jobTitles.ifBlank { "UI/UX Jobs" },
                         form.location.ifBlank { "India" },
                         form.experienceLevel,
                         effectiveSort,
@@ -918,7 +1039,7 @@ private fun CampaignLauncherCard(
             AssistChip(
                 onClick = {
                     val url = ApifyNormalizer.buildNaukriSearchUrl(
-                        form.jobTitles.ifBlank { "UI/UX Designer" },
+                        form.jobTitles.ifBlank { "UI/UX Jobs" },
                         form.location.ifBlank { "India" },
                         form.experienceLevel,
                         form.sortBy,
@@ -934,7 +1055,7 @@ private fun CampaignLauncherCard(
             AssistChip(
                 onClick = {
                     val url = ApifyNormalizer.buildIndeedSearchUrl(
-                        form.jobTitles.ifBlank { "UI/UX Designer" },
+                        form.jobTitles.ifBlank { "UI/UX Jobs" },
                         form.location.ifBlank { "India" },
                         form.sortBy,
                     )
@@ -1005,8 +1126,15 @@ private fun CampaignLauncherCard(
         ) {
             Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
+            val ctaText = when {
+                isCampaignRunning -> "Scraping ${form.source.badgeLabel}…"
+                hasContinuation && activeCampaignCursor != null ->
+                    "Continue Scrape (+${form.scrapeLimit} from Page ${activeCampaignCursor.nextPage})"
+                else ->
+                    "Scrape ${form.source.badgeLabel} (${form.sortBy.label})"
+            }
             Text(
-                text = if (isCampaignRunning) "Running campaign…" else "Launch ${form.source.badgeLabel} Campaign",
+                text = ctaText,
                 style = MaterialTheme.typography.labelLarge,
             )
         }
