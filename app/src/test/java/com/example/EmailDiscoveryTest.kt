@@ -14,6 +14,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EmailDiscoveryTest {
+    @Test
+    fun repeatedAddressesKeepMailtoPriorityAndFirstSeenOrder() {
+        val raw = """info@acme.com <a href="mailto:jobs@acme.com">jobs@acme.com</a> INFO@acme.com"""
+        assertEquals(
+            listOf("jobs@acme.com", "info@acme.com"),
+            EmailExtractorAndRanker.extractAllValidEmails(raw),
+        )
+    }
+
 
     // 1. Normal job description containing plain recruitment email
     @Test
