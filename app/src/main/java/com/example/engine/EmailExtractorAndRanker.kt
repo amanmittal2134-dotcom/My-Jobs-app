@@ -9,6 +9,12 @@ import kotlin.math.pow
  * Kept free of android.* and org.json.* so it runs directly inside JVM unit tests.
  */
 object EmailExtractorAndRanker {
+    private val HTML_BREAK_REGEX = Regex("""(?i)<br\s*/?>|</p>|</div>|</li>|</tr>""")
+    private val WORD_DOT_REGEX = Regex("""(?i)\s+dot\s+""")
+    private val HEX_ID_REGEX = Regex("""^[0-9a-f]{24,}$""")
+    private val DIMENSION_REGEX = Regex("""^\d+x\d+$""")
+    private val NON_ALNUM_REGEX = Regex("""[^a-z0-9]""")
+    private val TOKEN_SEPARATOR_REGEX = Regex("""[^a-z0-9]+""")
 
     private val EMAIL_REGEX = Regex(
         """[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,24}""",
@@ -166,14 +172,14 @@ object EmailExtractorAndRanker {
                     " mailto:${decodeEntitiesAndUrl(target)} "
                 }
             }
-            .replace(Regex("""(?i)<br\s*/?>|</p>|</div>|</li>|</tr>"""), "\n")
+            .replace(HTML_BREAK_REGEX, "\n")
             .replace(HTML_TAG_REGEX, " ")
         s = decodeEntitiesAndUrl(s)
         s = s.replace("mailto:", " ", ignoreCase = true)
         s = OBFUSCATED_DOT_REGEX.replace(s, ".")
         s = OBFUSCATED_AT_REGEX.replace(s, "@")
         s = OBFUSCATED_WORD_AT_DOT_REGEX.replace(s) { m ->
-            val domainTail = m.groupValues[3].replace(Regex("""(?i)\s+dot\s+"""), ".")
+            val domainTail = m.groupValues[3].replace(WORD_DOT_REGEX, ".")
             "${m.groupValues[1]}@${m.groupValues[2]}.$domainTail"
         }
         s = SPACED_AT_REGEX.replace(s, "@")
@@ -214,29 +220,23 @@ object EmailExtractorAndRanker {
      */
     fun extractAllValidEmails(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()
-        val found = LinkedHashSet<String>()
+        return extractFromNormalized(raw, normalizeContentForExtraction(raw))
+    }
 
-        // Capture mailto targets directly first (handles URL-encoded mailto:hiring%40co.com)
+    private fun extractFromNormalized(raw: String, normalized: String): List<String> {
+        // Preserve mailto priority and validate each distinct address once.
+        val candidates = linkedSetOf<String>()
         MAILTO_HREF_REGEX.findAll(raw).forEach { match ->
-            val rawTarget = decodeEntitiesAndUrl(match.groupValues[1].substringBefore('?'))
-            val candidate = sanitizeCandidateEmail(rawTarget)
-            if (validateEmailSyntaxAndDomain(candidate).syntaxValid &&
-                validateEmailSyntaxAndDomain(candidate).domainValid &&
-                !validateEmailSyntaxAndDomain(candidate).disposable
-            ) {
-                found.add(candidate)
-            }
+            val target = decodeEntitiesAndUrl(match.groupValues[1].substringBefore('?'))
+            candidates.add(sanitizeCandidateEmail(target))
         }
-
-        val normalized = normalizeContentForExtraction(raw)
         EMAIL_REGEX.findAll(normalized).forEach { match ->
-            val candidate = sanitizeCandidateEmail(match.value)
-            val validation = validateEmailSyntaxAndDomain(candidate)
-            if (validation.syntaxValid && validation.domainValid && !validation.disposable) {
-                found.add(candidate)
-            }
+            candidates.add(sanitizeCandidateEmail(match.value))
         }
-        return found.toList()
+        return candidates.filter { candidate ->
+            val validation = validateEmailSyntaxAndDomain(candidate)
+            validation.syntaxValid && validation.domainValid && !validation.disposable
+        }
     }
 
     fun sanitizeCandidateEmail(raw: String): String {
@@ -291,7 +291,7 @@ object EmailExtractorAndRanker {
         if (REJECTED_DOMAINS.any { domain == it || domain.endsWith(".$it") }) {
             return EmailValidationResult(email, true, false, false, "Placeholder, tracking, or platform domain", status = EmailValidationStatus.INVALID)
         }
-        if (Regex("""^[0-9a-f]{24,}$""").matches(local) || Regex("""^\d+x\d+$""").matches(local)) {
+        if (HEX_ID_REGEX.matches(local) || DIMENSION_REGEX.matches(local)) {
             return EmailValidationResult(email, true, false, false, "Tracking or image token", status = EmailValidationStatus.INVALID)
         }
         val localPrefixBase = local.substringBefore('+').trim()
@@ -476,7 +476,7 @@ object EmailExtractorAndRanker {
         ) {
             if (raw.isBlank()) return
             val normalizedForContext = normalizeContentForExtraction(raw)
-            extractAllValidEmails(raw).forEach { email ->
+            extractFromNormalized(raw, normalizedForContext).forEach { email ->
                 val verdict = ContextualEmailClassifier.evaluateContext(
                     email = email,
                     surroundingText = normalizedForContext,
@@ -744,18 +744,18 @@ object EmailExtractorAndRanker {
         }
 
         val sld = domain.substringBefore('.')
-            .replace(Regex("""[^a-z0-9]"""), "")
+            .replace(NON_ALNUM_REGEX, "")
         val fullHostClean = domain
             .substringBeforeLast('.')
-            .replace(Regex("""[^a-z0-9]"""), "")
+            .replace(NON_ALNUM_REGEX, "")
 
         val companyWords = companyName.lowercase()
             .replace(Regex("""\b(pvt|private|ltd|limited|inc|incorporated|llc|llp|corp|corporation|co|technologies|technology|solutions|services|india|global|labs|studio|studios|systems|software|the|and|of)\b"""), " ")
-            .split(Regex("""[^a-z0-9]+"""))
+            .split(TOKEN_SEPARATOR_REGEX)
             .filter { it.length >= 3 }
 
         val acronym = companyName.lowercase()
-            .split(Regex("""[^a-z0-9]+"""))
+            .split(TOKEN_SEPARATOR_REGEX)
             .filter { it.isNotBlank() && it !in setOf("pvt", "ltd", "inc", "llc", "the", "and", "of") }
             .joinToString("") { it.first().toString() }
 
