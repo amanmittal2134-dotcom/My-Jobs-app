@@ -186,12 +186,13 @@ fun FindMissingEmailsDialog(
     pendingResumeCount: Int,
     onDismiss: () -> Unit,
     onSelectMode: (EmailDiscoveryMode) -> Unit,
-    onRunMissing: (retryFailed: Boolean, refreshExpired: Boolean, onlySelected: Boolean) -> Unit,
+    onRunMissing: (retryFailed: Boolean, refreshExpired: Boolean, forceRefresh: Boolean, onlySelected: Boolean) -> Unit,
     onReprocessDataset: () -> Unit,
     onResume: () -> Unit,
 ) {
     var retryFailed by remember { mutableStateOf(false) }
     var refreshExpired by remember { mutableStateOf(false) }
+    var forceRefresh by remember { mutableStateOf(false) }
     var onlySelected by remember { mutableStateOf(selectedCount > 0) }
 
     AlertDialog(
@@ -239,6 +240,10 @@ fun FindMissingEmailsDialog(
                     Checkbox(checked = refreshExpired, onCheckedChange = { refreshExpired = it })
                     Text("Refresh expired contacts (30-day TTL)", style = MaterialTheme.typography.bodyMedium)
                 }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = forceRefresh, onCheckedChange = { forceRefresh = it })
+                    Text("Force refresh (bypass cache & recheck source)", style = MaterialTheme.typography.bodyMedium)
+                }
 
                 OutlinedButton(
                     onClick = {
@@ -271,9 +276,9 @@ fun FindMissingEmailsDialog(
             Button(
                 onClick = {
                     onDismiss()
-                    onRunMissing(retryFailed, refreshExpired, onlySelected && selectedCount > 0)
+                    onRunMissing(retryFailed, refreshExpired, forceRefresh, onlySelected && selectedCount > 0)
                 },
-                enabled = missingCount > 0 || retryFailed || refreshExpired || selectedCount > 0,
+                enabled = missingCount > 0 || retryFailed || refreshExpired || forceRefresh || selectedCount > 0,
                 modifier = Modifier.testTag("start_find_missing_emails_button"),
             ) {
                 Icon(Icons.Default.FindInPage, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -296,6 +301,7 @@ fun EmailSourceInfoDialog(
     onRetryDiscovery: () -> Unit,
 ) {
     val checkedLabel = formatCheckedDate(lead.lastEmailCheckedAtMs)
+    val validatedLabel = formatCheckedDate(lead.lastValidationCheckedAtMs)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -312,7 +318,23 @@ fun EmailSourceInfoDialog(
                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
                     color = if (lead.contactEmail.isNotBlank()) MaterialTheme.colorScheme.primary else SemanticWarning,
                 )
-                Text("Source: ${lead.emailSourceEnum.label}", style = MaterialTheme.typography.bodySmall)
+                if (lead.previousContactEmail.isNotBlank() && !lead.previousContactEmail.equals(lead.contactEmail, ignoreCase = true)) {
+                    Text(
+                        text = "Previous: ${lead.previousContactEmail}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = "Source: ${lead.emailSourceEnum.label}" +
+                        if (lead.emailSourceField.isNotBlank()) " (${lead.emailSourceField})" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    text = "Contact Approval: ${lead.contactApprovalEnum.label} · App Approval: ${lead.applicationApprovalEnum.label}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Text(
                     text = "Validation: ${lead.validationStatusEnum.label}" +
                         if (lead.manualContactEdited) " · Manually Locked" else "",
@@ -324,6 +346,13 @@ fun EmailSourceInfoDialog(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                 )
+                if (lead.contactNeedsReview && lead.contactReviewReason.isNotBlank()) {
+                    Text(
+                        text = "Review Flag: ${lead.contactReviewReason}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SemanticWarning,
+                    )
+                }
                 if (lead.emailConfidenceScore > 0) {
                     Text(
                         text = "Relevance Score: ${lead.emailConfidenceScore}/100 (relevance, not deliverability guarantee)",
@@ -351,6 +380,9 @@ fun EmailSourceInfoDialog(
                 if (checkedLabel.isNotBlank()) {
                     Text("Last Checked: $checkedLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                if (validatedLabel.isNotBlank()) {
+                    Text("Last Validated: $validatedLabel", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 if (lead.discoveryFailureReason.isNotBlank()) {
                     Text("Note: ${lead.discoveryFailureReason}", style = MaterialTheme.typography.bodySmall, color = SemanticWarning)
                 }
@@ -371,7 +403,7 @@ fun EmailSourceInfoDialog(
                 }) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Retry")
+                    Text("Force Refresh")
                 }
             }
         },

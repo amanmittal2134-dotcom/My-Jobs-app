@@ -640,12 +640,16 @@ private fun LeadsTabHost(
         onToggleQueuePause = viewModel::toggleQueuePauseResume,
         onLaunchBoardScrape = viewModel::launchQuickBoardScrape,
         onDirectCompanyLookup = viewModel::runDirectCompanyLookup,
-        onFindMissingEmails = { retryFailed, refreshExpired, targetIds ->
-            viewModel.findMissingEmailsForExistingLeads(retryFailed, refreshExpired, targetIds)
+        onFindMissingEmails = { retryFailed, refreshExpired, forceRefresh, targetIds ->
+            viewModel.findMissingEmailsForExistingLeads(retryFailed, refreshExpired, targetIds, forceRefresh)
         },
         onCancelDiscovery = viewModel::cancelEmailDiscovery,
         onResumeDiscovery = viewModel::resumeEmailDiscovery,
-        onRetrySingleLead = viewModel::retrySingleLeadDiscovery,
+        onRetrySingleLead = viewModel::forceRefreshLeadContact,
+        onApproveContact = viewModel::approveLeadContact,
+        onRejectContact = viewModel::rejectLeadContact,
+        onApproveApplication = viewModel::approveLeadApplication,
+        onRejectApplication = viewModel::rejectLeadApplication,
         onReprocessDataset = { viewModel.reprocessLatestDatasetWithoutScraping() },
         onUpdateDiscoveryMode = { mode -> viewModel.updateCampaignForm { it.copy(discoveryMode = mode) } },
         onUpdateManualContact = viewModel::updateLeadManualContact,

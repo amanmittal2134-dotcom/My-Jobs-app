@@ -42,6 +42,7 @@ data class ApifyRunResult(
 data class GoogleSnippetResult(
     val combinedSnippetText: String,
     val topUrls: List<String>,
+    val organicResults: List<SearchOrganicResult> = emptyList(),
 )
 
 class ApifyQuotaException(message: String) : Exception(message)
@@ -394,6 +395,7 @@ class ApifyService {
                 val (_, items) = executeActorRun(account.token, actorId, payload, maxWaitSeconds = 55)
                 val snippetBuilder = StringBuilder()
                 val urls = mutableListOf<String>()
+                val organicItems = mutableListOf<SearchOrganicResult>()
 
                 items.forEach { page ->
                     val organic = page.optJSONArray("organicResults") ?: page.optJSONArray("results")
@@ -405,6 +407,14 @@ class ApifyService {
                             val desc = res.safeOptString("description").ifBlank { res.safeOptString("snippet") }
                             val email = res.safeOptString("email")
                             val url = res.safeOptString("url").ifBlank { res.safeOptString("link") }
+                            organicItems.add(
+                                SearchOrganicResult(
+                                    title = title,
+                                    snippet = desc,
+                                    url = url,
+                                    email = email,
+                                )
+                            )
                             snippetBuilder.append(title).append(' ')
                             snippetBuilder.append(desc).append(' ')
                             if (email.isNotBlank()) snippetBuilder.append(email).append(' ')
@@ -415,12 +425,23 @@ class ApifyService {
                         }
                     } else {
                         // Flat item schema fallback
-                        snippetBuilder.append(page.safeOptString("title")).append(' ')
-                        snippetBuilder.append(page.safeOptString("description")).append(' ')
-                        snippetBuilder.append(page.safeOptString("snippet")).append(' ')
+                        val title = page.safeOptString("title")
+                        val desc = page.safeOptString("description").ifBlank { page.safeOptString("snippet") }
                         val email = page.safeOptString("email")
-                        if (email.isNotBlank()) snippetBuilder.append(email).append(' ')
                         val url = page.safeOptString("url").ifBlank { page.safeOptString("link") }
+                        if (title.isNotBlank() || desc.isNotBlank() || url.isNotBlank() || email.isNotBlank()) {
+                            organicItems.add(
+                                SearchOrganicResult(
+                                    title = title,
+                                    snippet = desc,
+                                    url = url,
+                                    email = email,
+                                )
+                            )
+                        }
+                        snippetBuilder.append(title).append(' ')
+                        snippetBuilder.append(desc).append(' ')
+                        if (email.isNotBlank()) snippetBuilder.append(email).append(' ')
                         if (url.isNotBlank()) {
                             urls.add(url)
                             snippetBuilder.append(url).append('\n')
@@ -431,6 +452,7 @@ class ApifyService {
                     GoogleSnippetResult(
                         combinedSnippetText = snippetBuilder.toString(),
                         topUrls = urls.distinct().take(5),
+                        organicResults = organicItems.take(5),
                     )
                 )
             } catch (quota: ApifyQuotaException) {

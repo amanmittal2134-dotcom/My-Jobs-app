@@ -94,6 +94,8 @@ data class RankedEmailCandidate(
     val isExplicitRecruitment: Boolean = false,
     val isGenericContact: Boolean = false,
     val validationStatus: EmailValidationStatus = EmailValidationStatus.PUBLICLY_LISTED,
+    val needsManualReview: Boolean = false,
+    val reviewReason: String = "",
 )
 
 data class EmailValidationResult(

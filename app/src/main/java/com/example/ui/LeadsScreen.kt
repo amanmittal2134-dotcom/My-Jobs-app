@@ -135,10 +135,14 @@ fun LeadsScreen(
     onToggleQueuePause: () -> Unit,
     onLaunchBoardScrape: (JobSourcePlatform) -> Unit,
     onDirectCompanyLookup: (String, String) -> Unit,
-    onFindMissingEmails: (Boolean, Boolean, Set<String>?) -> Unit = { _, _, _ -> },
+    onFindMissingEmails: (Boolean, Boolean, Boolean, Set<String>?) -> Unit = { _, _, _, _ -> },
     onCancelDiscovery: () -> Unit = {},
     onResumeDiscovery: () -> Unit = {},
     onRetrySingleLead: (JobLead) -> Unit = {},
+    onApproveContact: (String) -> Unit = {},
+    onRejectContact: (String) -> Unit = {},
+    onApproveApplication: (String) -> Unit = {},
+    onRejectApplication: (String) -> Unit = {},
     onReprocessDataset: () -> Unit = {},
     onUpdateDiscoveryMode: (EmailDiscoveryMode) -> Unit = {},
     onUpdateManualContact: (String, String, String, String) -> Unit = { _, _, _, _ -> },
@@ -687,6 +691,10 @@ fun LeadsScreen(
                     inspectingLead = null
                     onRetrySingleLead(liveLead)
                 },
+                onApproveContact = { onApproveContact(liveLead.id) },
+                onRejectContact = { onRejectContact(liveLead.id) },
+                onApproveApplication = { onApproveApplication(liveLead.id) },
+                onRejectApplication = { onRejectApplication(liveLead.id) },
             )
         }
     }
@@ -721,9 +729,9 @@ fun LeadsScreen(
             pendingResumeCount = pendingResumeCount,
             onDismiss = { showFindMissingDialog = false },
             onSelectMode = onUpdateDiscoveryMode,
-            onRunMissing = { retryFailed, refreshExpired, onlySelected ->
+            onRunMissing = { retryFailed, refreshExpired, forceRefresh, onlySelected ->
                 val targetIds = if (onlySelected) selectedLeadIds else null
-                onFindMissingEmails(retryFailed, refreshExpired, targetIds)
+                onFindMissingEmails(retryFailed, refreshExpired, forceRefresh, targetIds)
                 if (onlySelected) {
                     multiSelectMode = false
                     selectedLeadIds = emptySet()
@@ -1177,6 +1185,27 @@ private fun LeadCard(
                             contentColor = SemanticWarning,
                         )
                     }
+                    if (lead.contactNeedsReview) {
+                        BadgePill(
+                            text = "Review",
+                            containerColor = SemanticWarning.copy(alpha = 0.18f),
+                            contentColor = SemanticWarning,
+                        )
+                    }
+                    if (lead.contactApprovalEnum == com.example.engine.ApprovalStatus.APPROVED) {
+                        BadgePill(
+                            text = "Contact ✓",
+                            containerColor = SemanticSuccess.copy(alpha = 0.14f),
+                            contentColor = SemanticSuccess,
+                        )
+                    }
+                    if (lead.applicationApprovalEnum == com.example.engine.ApprovalStatus.APPROVED) {
+                        BadgePill(
+                            text = "App ✓",
+                            containerColor = SemanticSuccess.copy(alpha = 0.18f),
+                            contentColor = SemanticSuccess,
+                        )
+                    }
                 }
             }
 
@@ -1497,6 +1526,7 @@ private fun DirectCompanyLookupDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LeadDetailSheetContent(
     lead: JobLead,
@@ -1508,6 +1538,10 @@ private fun LeadDetailSheetContent(
     onViewSource: () -> Unit = {},
     onEditContact: () -> Unit = {},
     onRetryDiscovery: () -> Unit = {},
+    onApproveContact: () -> Unit = {},
+    onRejectContact: () -> Unit = {},
+    onApproveApplication: () -> Unit = {},
+    onRejectApplication: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -1587,6 +1621,85 @@ private fun LeadDetailSheetContent(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+        if (lead.contactEmail.isNotBlank()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                BadgePill(
+                    text = "Contact: ${lead.contactApprovalEnum.label}",
+                    containerColor = when (lead.contactApprovalEnum) {
+                        com.example.engine.ApprovalStatus.APPROVED -> SemanticSuccess.copy(alpha = 0.15f)
+                        com.example.engine.ApprovalStatus.REJECTED -> SemanticDanger.copy(alpha = 0.15f)
+                        com.example.engine.ApprovalStatus.NEEDS_REVIEW -> SemanticWarning.copy(alpha = 0.18f)
+                        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    contentColor = when (lead.contactApprovalEnum) {
+                        com.example.engine.ApprovalStatus.APPROVED -> SemanticSuccess
+                        com.example.engine.ApprovalStatus.REJECTED -> SemanticDanger
+                        com.example.engine.ApprovalStatus.NEEDS_REVIEW -> SemanticWarning
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                BadgePill(
+                    text = "Application: ${lead.applicationApprovalEnum.label}",
+                    containerColor = when (lead.applicationApprovalEnum) {
+                        com.example.engine.ApprovalStatus.APPROVED -> SemanticSuccess.copy(alpha = 0.15f)
+                        com.example.engine.ApprovalStatus.REJECTED -> SemanticDanger.copy(alpha = 0.15f)
+                        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
+                    contentColor = when (lead.applicationApprovalEnum) {
+                        com.example.engine.ApprovalStatus.APPROVED -> SemanticSuccess
+                        com.example.engine.ApprovalStatus.REJECTED -> SemanticDanger
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            if (lead.contactNeedsReview && lead.contactReviewReason.isNotBlank()) {
+                Text(
+                    text = "Review reason: ${lead.contactReviewReason}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SemanticWarning,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onApproveContact,
+                    modifier = Modifier.testTag("approve_contact_button"),
+                ) {
+                    Text(
+                        if (lead.contactApprovalEnum == com.example.engine.ApprovalStatus.APPROVED) "Contact Approved" else "Approve Contact",
+                        maxLines = 1,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onRejectContact,
+                    modifier = Modifier.testTag("reject_contact_button"),
+                ) {
+                    Text("Reject Contact", maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = onApproveApplication,
+                    enabled = lead.contactApprovalEnum == com.example.engine.ApprovalStatus.APPROVED,
+                    modifier = Modifier.testTag("approve_application_button"),
+                ) {
+                    Text(
+                        if (lead.applicationApprovalEnum == com.example.engine.ApprovalStatus.APPROVED) "App Approved" else "Approve App",
+                        maxLines = 1,
+                    )
+                }
+                if (lead.applicationApprovalEnum == com.example.engine.ApprovalStatus.APPROVED) {
+                    OutlinedButton(onClick = onRejectApplication) {
+                        Text("Revoke App", maxLines = 1)
+                    }
+                }
+            }
         }
         if (lead.contactPhone.isNotBlank()) {
             Text(

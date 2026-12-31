@@ -262,6 +262,14 @@ class ContactDiscoveryEngine(
             },
             emailConfidenceScore = bestCandidate?.score ?: 0,
             emailSourceUrl = bestCandidate?.sourceUrl?.ifBlank { jobUrl.ifBlank { applyFallback } }.orEmpty().take(950),
+            emailSourceField = bestCandidate?.sourceField.orEmpty().take(120),
+            contactNeedsReview = bestCandidate?.needsManualReview ?: false,
+            contactReviewReason = bestCandidate?.reviewReason.orEmpty().take(300),
+            contactApprovalStatus = when {
+                bestCandidate?.needsManualReview == true -> ApprovalStatus.NEEDS_REVIEW.name
+                else -> ApprovalStatus.PENDING.name
+            },
+            applicationApprovalStatus = ApprovalStatus.PENDING.name,
             lastEmailCheckedAtMs = if (directEmail.isNotBlank()) nowMs else 0L,
             status = when {
                 directEmail.isNotBlank() -> LeadStatus.READY.name
@@ -315,9 +323,14 @@ class ContactDiscoveryEngine(
         val domain: String = "",
         val source: EmailDiscoverySource = EmailDiscoverySource.NONE,
         val sourceUrl: String = "",
+        val sourceField: String = "",
         val confidenceScore: Int = 0,
         val validationStatus: EmailValidationStatus = EmailValidationStatus.NO_EMAIL_FOUND,
+        val needsManualReview: Boolean = false,
+        val reviewReason: String = "",
+        val validationCheckedAtMs: Long = 0L,
         val failed: Boolean = false,
+        val networkError: Boolean = false,
         val failureReason: String = "",
     )
 
@@ -337,6 +350,7 @@ class ContactDiscoveryEngine(
         discoveryMode: EmailDiscoveryMode = EmailDiscoveryMode.BALANCED,
         retryFailedCache: Boolean = false,
         refreshExpiredCache: Boolean = false,
+        forceRefresh: Boolean = false,
         onProgress: ((DiscoveryProgressStats) -> Unit)? = null,
         onAccountOutOfCredits: suspend (String) -> Unit,
         onActiveAccountSwitched: suspend (String) -> Unit,
@@ -351,17 +365,16 @@ class ContactDiscoveryEngine(
             .associateBy { it.companyDomain.lowercase() }
             .toMutableMap()
 
+        val terminalApplicationStatuses = setOf(
+            LeadStatus.SENT,
+            LeadStatus.REPLIED,
+            LeadStatus.APPLIED_MANUAL,
+            LeadStatus.INTERVIEWING,
+            LeadStatus.OFFER,
+            LeadStatus.REJECTED,
+        )
         val emailedCompanies = existingLeads
-            .filter {
-                it.statusEnum in setOf(
-                    LeadStatus.SENT,
-                    LeadStatus.REPLIED,
-                    LeadStatus.APPLIED_MANUAL,
-                    LeadStatus.INTERVIEWING,
-                    LeadStatus.OFFER,
-                    LeadStatus.REJECTED,
-                )
-            }
+            .filter { it.statusEnum in terminalApplicationStatuses }
             .mapNotNull { it.normalizedCompany.takeIf { c -> c.isNotBlank() } }
             .toSet()
         val emailedAddresses = existingLeads
@@ -374,7 +387,6 @@ class ContactDiscoveryEngine(
         var websiteEmailsFound = 0
         var searchEngineEmailsFound = 0
         var cachedContactsReused = 0
-        var searchCallsUsed = 0
         var uniqueCompaniesSearched = 0
         var careerPagesFound = 0
         var applicationLinksFound = 0
@@ -382,7 +394,13 @@ class ContactDiscoveryEngine(
         var processedCount = 0
         var firstLookupError = ""
         val effectiveBudget = if (discoveryMode.allowSearchApi) maxGoogleLookups.coerceAtLeast(0) else 0
+        val budgetTracker = BillableBudgetTracker(effectiveBudget)
         val newOrUpdatedCaches = mutableListOf<CompanyContactCache>()
+        val previousEmailsByLeadKey = mutableMapOf<String, String>()
+        val forceRefreshKeys = mutableSetOf<String>()
+
+        fun leadKey(lead: JobLead): String =
+            lead.id.ifBlank { "${lead.normalizedCompany}|${lead.jobUrl}|${lead.jobTitle}" }
 
         fun snapshotStats(stage: String, relevantCount: Int, totalToProcess: Int, cancelled: Boolean = false) =
             DiscoveryProgressStats(
@@ -399,14 +417,14 @@ class ContactDiscoveryEngine(
                 uniqueCompaniesSearched = uniqueCompaniesSearched,
                 applicationLinksFound = applicationLinksFound,
                 failedSearches = failedSearches,
-                searchCallsUsed = searchCallsUsed,
-                searchBudgetCap = effectiveBudget,
+                searchCallsUsed = budgetTracker.usedCount(),
+                searchBudgetCap = budgetTracker.effectiveLimit(),
                 processedCount = processedCount,
                 totalToProcess = totalToProcess,
                 lastError = firstLookupError,
             )
 
-        // STEP 1 & STEP 2: Relevance pre-filter, direct extraction check & TTL-aware DB cache resolution (0 credits)
+        // STEP 1 & STEP 2: Relevance pre-filter, contextual local extraction & TTL-aware DB cache resolution (0 credits)
         val stage1 = rawLeads.map { lead ->
             // Never overwrite manually edited contacts
             if (lead.manualContactEdited && lead.contactEmail.isNotBlank()) {
@@ -422,18 +440,51 @@ class ContactDiscoveryEngine(
 
             if (lead.bestExternalLink.isNotBlank()) applicationLinksFound++
 
+            val prevEmail = lead.contactEmail.trim().lowercase()
+            if (prevEmail.isNotBlank()) {
+                previousEmailsByLeadKey[leadKey(lead)] = prevEmail
+            }
+
+            val norm = lead.normalizedCompany
+            val leadDomain = EmailExtractorAndRanker.extractOfficialDomain(
+                lead.companyWebsite.ifBlank { lead.careerUrl.ifBlank { lead.applicationLink } }
+            )
+            val cached = cacheByNorm[norm] ?: if (leadDomain.isNotBlank()) cacheByDomain[leadDomain] else null
+            val cacheExpired = if (cached != null) {
+                DiscoveryCachePolicy.isExpired(
+                    expiresAtMs = cached.expiresAtMs,
+                    lastCheckedAtMs = cached.lastCheckedAtMs.takeIf { it > 0L } ?: (cached.updatedAt?.toDate()?.time ?: 0L),
+                    foundUsefulContact = cached.contactEmail.isNotBlank() || cached.careerUrl.isNotBlank(),
+                    nowMs = nowMs,
+                )
+            } else true
+
+            val mustForceRediscover = forceRefresh || (refreshExpiredCache && prevEmail.isNotBlank() && cacheExpired)
+            if (mustForceRediscover) {
+                // Force fresh check against original source, website, and search providers (bypass stored/cached email)
+                forceRefreshKeys.add(leadKey(lead))
+                return@map lead.copy(
+                    previousContactEmail = prevEmail.ifBlank { lead.previousContactEmail },
+                    contactEmail = "",
+                    emailValidationStatus = EmailValidationStatus.UNVERIFIED.name,
+                    discoveryFailed = false,
+                    discoveryFailureReason = "",
+                )
+            }
+
             // Step 1: Validate & use direct email already extracted from Apify JSON
             if (lead.contactEmail.isNotBlank()) {
                 val valResult = EmailExtractorAndRanker.validateEmailSyntaxAndDomain(lead.contactEmail)
-                if (valResult.syntaxValid && valResult.domainValid && !valResult.disposable) {
+                val isNonRecruit = ContextualEmailClassifier.isNonRecruitmentLocalPart(valResult.email)
+                if (valResult.syntaxValid && valResult.domainValid && !valResult.disposable && !isNonRecruit) {
                     val isDup = strictDuplicateGuard && (
                         valResult.email in emailedAddresses ||
                             (lead.normalizedCompany.isNotBlank() && lead.normalizedCompany in emailedCompanies)
                         )
                     if (!isDup) directEmailsFound++
                     val domain = EmailExtractorAndRanker.extractOfficialDomain(lead.companyWebsite.ifBlank { lead.careerUrl })
-                    if (lead.normalizedCompany.isNotBlank()) {
-                        val cached = CompanyContactCache(
+                    if (lead.normalizedCompany.isNotBlank() && !lead.contactNeedsReview) {
+                        val newCache = CompanyContactCache(
                             companyName = lead.companyName,
                             normalizedCompany = lead.normalizedCompany,
                             contactEmail = valResult.email,
@@ -447,33 +498,53 @@ class ContactDiscoveryEngine(
                             lastCheckedAtMs = nowMs,
                             expiresAtMs = DiscoveryCachePolicy.computeExpiryMs(true, nowMs),
                         )
-                        cacheByNorm[lead.normalizedCompany] = cached
-                        if (domain.isNotBlank()) cacheByDomain[domain] = cached
-                        newOrUpdatedCaches.add(cached)
+                        cacheByNorm[lead.normalizedCompany] = newCache
+                        if (domain.isNotBlank()) cacheByDomain[domain] = newCache
+                        newOrUpdatedCaches.add(newCache)
+                    }
+                    val preservedStatus = if (lead.statusEnum in terminalApplicationStatuses) {
+                        lead.status
+                    } else if (isDup) {
+                        LeadStatus.DUPLICATE.name
+                    } else {
+                        LeadStatus.READY.name
                     }
                     return@map lead.copy(
                         contactEmail = valResult.email,
-                        emailSource = EmailDiscoverySource.TEXT.name,
+                        emailSource = lead.emailSource.ifBlank { EmailDiscoverySource.TEXT.name },
                         emailValidationStatus = lead.emailValidationStatus.ifBlank { valResult.status.name },
                         emailConfidenceScore = lead.emailConfidenceScore.takeIf { it > 0 } ?: 95,
                         lastEmailCheckedAtMs = nowMs,
                         discoveryFailed = false,
                         discoveryFailureReason = "",
-                        status = if (isDup) LeadStatus.DUPLICATE.name else LeadStatus.READY.name,
+                        status = preservedStatus,
                     )
                 }
             }
 
-            // Re-scan description text locally if contactEmail was empty (handles existing DB leads from earlier app versions!)
-            val localCandidates = EmailExtractorAndRanker.extractAllValidEmails(
-                "${lead.jobTitle}\n${lead.jobDescription}\n${lead.applicationLink}"
-            ).map { em ->
-                EmailExtractorAndRanker.scoreCandidate(
+            // Re-scan description text locally using CONTEXTUAL intent classification (never harvests applicant emails!)
+            val localCombined = "${lead.jobTitle}\n${lead.jobDescription}\n${lead.applicationLink}"
+            val localCandidates = EmailExtractorAndRanker.extractAllValidEmails(localCombined).mapNotNull { em ->
+                val verdict = ContextualEmailClassifier.evaluateContext(
+                    email = em,
+                    surroundingText = localCombined,
+                    sourceField = "jobDescription",
+                    isExplicitRecruiterField = false,
+                    commentAuthorMatchesPostAuthor = null,
+                )
+                if (!verdict.accept) return@mapNotNull null
+                val scored = EmailExtractorAndRanker.scoreCandidate(
                     email = em,
                     sourceType = "TEXT",
                     sourceField = "jobDescription",
                     sourceUrl = lead.jobUrl.ifBlank { lead.applicationLink },
                     companyName = lead.companyName,
+                    verifiedDomain = leadDomain,
+                )
+                if (scored.score <= 0) null else scored.copy(
+                    score = (scored.score + verdict.scoreAdjustment).coerceIn(1, 100),
+                    needsManualReview = verdict.needsManualReview,
+                    reviewReason = if (verdict.needsManualReview) verdict.reason else "",
                 )
             }
             val localBest = EmailExtractorAndRanker.pickBestCandidate(localCandidates)
@@ -483,40 +554,48 @@ class ContactDiscoveryEngine(
                         (lead.normalizedCompany.isNotBlank() && lead.normalizedCompany in emailedCompanies)
                     )
                 if (!isDup) directEmailsFound++
+                val preservedStatus = if (lead.statusEnum in terminalApplicationStatuses) {
+                    lead.status
+                } else if (isDup) {
+                    LeadStatus.DUPLICATE.name
+                } else {
+                    LeadStatus.READY.name
+                }
                 return@map lead.copy(
                     contactEmail = localBest.email,
                     emailSource = EmailDiscoverySource.TEXT.name,
+                    emailSourceField = localBest.sourceField,
                     emailValidationStatus = localBest.validationStatus.name,
                     emailConfidenceScore = localBest.score,
                     emailSourceUrl = localBest.sourceUrl,
+                    contactNeedsReview = localBest.needsManualReview,
+                    contactReviewReason = localBest.reviewReason,
+                    contactApprovalStatus = if (localBest.needsManualReview) ApprovalStatus.NEEDS_REVIEW.name else lead.contactApprovalStatus,
                     lastEmailCheckedAtMs = nowMs,
                     discoveryFailed = false,
                     discoveryFailureReason = "",
-                    status = if (isDup) LeadStatus.DUPLICATE.name else LeadStatus.READY.name,
+                    status = preservedStatus,
                 )
             }
 
             // Step 2: Check Company Contact Cache (by normalized company OR deduplicated company domain)
-            val norm = lead.normalizedCompany
-            val leadDomain = EmailExtractorAndRanker.extractOfficialDomain(
-                lead.companyWebsite.ifBlank { lead.careerUrl.ifBlank { lead.applicationLink } }
-            )
-            val cached = cacheByNorm[norm] ?: if (leadDomain.isNotBlank()) cacheByDomain[leadDomain] else null
             if (cached != null) {
-                val hasUseful = cached.contactEmail.isNotBlank() || cached.careerUrl.isNotBlank()
-                val expired = DiscoveryCachePolicy.isExpired(
-                    expiresAtMs = cached.expiresAtMs,
-                    lastCheckedAtMs = cached.lastCheckedAtMs.takeIf { it > 0L } ?: (cached.updatedAt?.toDate()?.time ?: 0L),
-                    foundUsefulContact = hasUseful,
-                    nowMs = nowMs,
-                )
-                val shouldUseCachedEmail = cached.contactEmail.isNotBlank() && (!expired || !refreshExpiredCache)
+                val shouldUseCachedEmail = cached.contactEmail.isNotBlank() &&
+                    (!cacheExpired || !refreshExpiredCache) &&
+                    !ContextualEmailClassifier.isNonRecruitmentLocalPart(cached.contactEmail)
                 if (shouldUseCachedEmail) {
                     val isDup = strictDuplicateGuard && (
                         cached.contactEmail.lowercase() in emailedAddresses ||
                             norm in emailedCompanies || cached.emailedCount > 0L
                         )
                     if (!isDup) cachedContactsReused++
+                    val preservedStatus = if (lead.statusEnum in terminalApplicationStatuses) {
+                        lead.status
+                    } else if (isDup) {
+                        LeadStatus.DUPLICATE.name
+                    } else {
+                        LeadStatus.READY.name
+                    }
                     return@map lead.copy(
                         contactEmail = cached.contactEmail,
                         careerUrl = lead.careerUrl.ifBlank { cached.careerUrl },
@@ -530,7 +609,7 @@ class ContactDiscoveryEngine(
                         lastEmailCheckedAtMs = cached.lastCheckedAtMs.takeIf { it > 0L } ?: nowMs,
                         discoveryFailed = false,
                         discoveryFailureReason = "",
-                        status = if (isDup) LeadStatus.DUPLICATE.name else LeadStatus.READY.name,
+                        status = preservedStatus,
                     )
                 } else if (cached.careerUrl.isNotBlank() && lead.careerUrl.isBlank()) {
                     careerPagesFound++
@@ -539,14 +618,14 @@ class ContactDiscoveryEngine(
                         companyWebsite = lead.companyWebsite.ifBlank {
                             if (cached.companyDomain.isNotBlank()) "https://${cached.companyDomain}" else ""
                         },
-                        status = LeadStatus.CAREER_PAGE.name,
+                        status = if (lead.statusEnum in terminalApplicationStatuses) lead.status else LeadStatus.CAREER_PAGE.name,
                     )
                 }
             }
 
             if (lead.careerUrl.isNotBlank()) {
                 careerPagesFound++
-                lead.copy(status = LeadStatus.CAREER_PAGE.name)
+                if (lead.statusEnum in terminalApplicationStatuses) lead else lead.copy(status = LeadStatus.CAREER_PAGE.name)
             } else {
                 lead
             }
@@ -557,13 +636,15 @@ class ContactDiscoveryEngine(
         // Build unique candidate companies for Steps 3–7 (avoiding duplicate paid searches for same company or expired negative cache)
         val missingCompanies = stage1
             .filter { lead ->
+                val isForced = leadKey(lead) in forceRefreshKeys
                 !lead.manualContactEdited &&
-                    lead.statusEnum in setOf(LeadStatus.NO_EMAIL, LeadStatus.CAREER_PAGE) &&
+                    (isForced || lead.statusEnum in setOf(LeadStatus.NO_EMAIL, LeadStatus.CAREER_PAGE)) &&
                     lead.contactEmail.isBlank() &&
-                    (!strictDuplicateGuard || lead.normalizedCompany.isBlank() || lead.normalizedCompany !in emailedCompanies) &&
+                    (isForced || !strictDuplicateGuard || lead.normalizedCompany.isBlank() || lead.normalizedCompany !in emailedCompanies) &&
                     (lead.normalizedCompany.isNotBlank() || (discoveryMode.allowWebInspection && lead.bestExternalLink.isNotBlank()))
             }
             .filter { lead ->
+                if (leadKey(lead) in forceRefreshKeys) return@filter true
                 val norm = lead.normalizedCompany
                 val cached = if (norm.isNotBlank()) cacheByNorm[norm] else null
                 if (cached != null && cached.searchFailed && !retryFailedCache) {
@@ -591,7 +672,9 @@ class ContactDiscoveryEngine(
         val hasGoogleCse = extraApiKeys.googleCseApiKey.isNotBlank() && extraApiKeys.googleCseCx.isNotBlank()
         val hasAvailableApify = apifyAccounts.any { it.token.isNotBlank() && !it.outOfCredits }
         val hasAnySearchProvider = hasSerper || hasGoogleCse || hasAvailableApify
-        val hasHunter = extraApiKeys.hunterApiKey.isNotBlank() && discoveryMode.allowHunterLookup
+        val hasHunter = extraApiKeys.hunterApiKey.isNotBlank() &&
+            discoveryMode.allowHunterLookup &&
+            !budgetTracker.isPaidDiscoveryDisabled()
         var fatalSearchError = false
 
         val semaphore = Semaphore(discoveryMode.maxConcurrency.coerceIn(1, 3))
@@ -679,9 +762,10 @@ class ContactDiscoveryEngine(
                                 }
                             }
 
-                            // STEP 6: Search Engine Enrichment (Serper.dev -> Google CSE -> Apify Google Search) within strict budget
+                            // STEP 6: Search Engine Enrichment (Serper.dev -> Google CSE -> Apify Google Search) within strict thread-safe budget
                             if (outcome.email.isBlank() && candidate.companyName.isNotBlank() &&
-                                discoveryMode.allowSearchApi && hasAnySearchProvider
+                                discoveryMode.allowSearchApi && hasAnySearchProvider &&
+                                !budgetTracker.isPaidDiscoveryDisabled()
                             ) {
                                 val queries = ApifyNormalizer.buildCompanyEnrichmentQueries(
                                     companyName = candidate.companyName,
@@ -691,19 +775,7 @@ class ContactDiscoveryEngine(
                                 var companySearchExecuted = false
                                 for (query in queries) {
                                     if (outcome.email.isNotBlank()) break
-                                    val canSpend = stateMutex.withLock {
-                                        if (fatalSearchError || searchCallsUsed >= effectiveBudget) {
-                                            false
-                                        } else {
-                                            searchCallsUsed++
-                                            if (!companySearchExecuted) {
-                                                uniqueCompaniesSearched++
-                                                companySearchExecuted = true
-                                            }
-                                            true
-                                        }
-                                    }
-                                    if (!canSpend) break
+                                    if (fatalSearchError || budgetTracker.isExhausted()) break
 
                                     val snippetResult = executeSearchWithBackoff(
                                         query = query,
@@ -712,36 +784,107 @@ class ContactDiscoveryEngine(
                                         extraApiKeys = extraApiKeys,
                                         apifyAccounts = apifyAccounts,
                                         googleActorId = googleActorId,
+                                        budgetTracker = budgetTracker,
+                                        onFirstCompanySearch = {
+                                            stateMutex.withLock {
+                                                if (!companySearchExecuted) {
+                                                    uniqueCompaniesSearched++
+                                                    companySearchExecuted = true
+                                                }
+                                            }
+                                        },
                                         onAccountOutOfCredits = onAccountOutOfCredits,
                                         onActiveAccountSwitched = onActiveAccountSwitched,
                                     )
 
                                     snippetResult.onSuccess { snippet ->
-                                        // Identify & verify official company domain from organic URLs
-                                        val matchedSite = snippet.topUrls
-                                            .map { EmailExtractorAndRanker.verifyDomainMatchesCompany(it, candidate.companyName) }
-                                            .firstOrNull { it.matchedCompany }
-                                        val verifiedDomain = outcome.domain.ifBlank { matchedSite?.domain.orEmpty() }
-                                        val verifiedSiteUrl = outcome.websiteUrl.ifBlank { matchedSite?.websiteUrl.orEmpty() }
+                                        // Evaluate EACH organic result independently — NEVER concatenate unrelated snippets!
+                                        val isolatedResults = snippet.organicResults.ifEmpty {
+                                            snippet.topUrls.map { u -> SearchOrganicResult("", "", u) }
+                                        }
 
-                                        val snippetCareersUrl = snippet.topUrls.firstOrNull { u ->
-                                            val l = u.lowercase()
-                                            "career" in l || "jobs" in l || "join-us" in l ||
-                                                "greenhouse.io" in l || "lever.co" in l || "ashbyhq.com" in l
-                                        }.orEmpty()
+                                        var verifiedDomain = outcome.domain
+                                        var verifiedSiteUrl = outcome.websiteUrl
+                                        var snippetCareersUrl = ""
+                                        val strictCandidates = mutableListOf<RankedEmailCandidate>()
 
-                                        val rankedSnippet = EmailExtractorAndRanker.extractAllValidEmails(snippet.combinedSnippetText)
-                                            .map { em ->
-                                                EmailExtractorAndRanker.scoreCandidate(
+                                        isolatedResults.forEach { item ->
+                                            // Track official company website URL strictly per result
+                                            val siteVerdict = ContextualEmailClassifier.evaluateCompanyIdentityMatch(
+                                                result = item,
+                                                candidateEmail = "",
+                                                companyName = candidate.companyName,
+                                                knownDomain = verifiedDomain,
+                                                jobEmployer = candidate.companyName,
+                                            )
+                                            if (siteVerdict.level == CompanyIdentityLevel.EXACT_COMPANY) {
+                                                if (verifiedDomain.isBlank()) verifiedDomain = siteVerdict.verifiedDomain
+                                                if (verifiedSiteUrl.isBlank()) verifiedSiteUrl = siteVerdict.websiteUrl
+                                            }
+
+                                            // Careers URL only from verified company result or explicit ATS hosts
+                                            val uLower = item.url.lowercase()
+                                            if (snippetCareersUrl.isBlank() && (
+                                                    (siteVerdict.level == CompanyIdentityLevel.EXACT_COMPANY && ("career" in uLower || "jobs" in uLower || "join-us" in uLower)) ||
+                                                        "greenhouse.io" in uLower || "lever.co" in uLower || "ashbyhq.com" in uLower
+                                                    )
+                                            ) {
+                                                snippetCareersUrl = item.url
+                                            }
+
+                                            // Extract emails ONLY from this single isolated result with its exact source URL
+                                            val singleResultText = "${item.title}\n${item.snippet}\n${item.email}"
+                                            val emailsInResult = EmailExtractorAndRanker.extractAllValidEmails(singleResultText)
+                                            emailsInResult.forEach { em ->
+                                                val identityVerdict = ContextualEmailClassifier.evaluateCompanyIdentityMatch(
+                                                    result = item,
+                                                    candidateEmail = em,
+                                                    companyName = candidate.companyName,
+                                                    knownDomain = verifiedDomain,
+                                                    jobEmployer = candidate.companyName,
+                                                )
+                                                // Strictly reject mismatched/unrelated companies!
+                                                if (!identityVerdict.accepted) return@forEach
+
+                                                val ctxVerdict = ContextualEmailClassifier.evaluateContext(
+                                                    email = em,
+                                                    surroundingText = singleResultText,
+                                                    sourceField = "searchResult",
+                                                    isExplicitRecruiterField = false,
+                                                    commentAuthorMatchesPostAuthor = null,
+                                                )
+                                                if (!ctxVerdict.accept) return@forEach
+
+                                                val scored = EmailExtractorAndRanker.scoreCandidate(
                                                     email = em,
                                                     sourceType = "GOOGLE",
-                                                    sourceField = "searchSnippet",
-                                                    sourceUrl = snippetCareersUrl.ifBlank { snippet.topUrls.firstOrNull().orEmpty() },
+                                                    sourceField = "searchResult",
+                                                    sourceUrl = item.url,
                                                     companyName = candidate.companyName,
-                                                    verifiedDomain = verifiedDomain,
+                                                    verifiedDomain = identityVerdict.verifiedDomain.ifBlank { verifiedDomain },
+                                                )
+                                                if (scored.score <= 0) return@forEach
+                                                val reviewRequired = identityVerdict.needsManualReview || ctxVerdict.needsManualReview
+                                                val cappedScore = minOf(
+                                                    (scored.score + ctxVerdict.scoreAdjustment).coerceIn(1, 100),
+                                                    identityVerdict.confidenceCap,
+                                                )
+                                                val reason = listOf(
+                                                    identityVerdict.reason.takeIf { identityVerdict.needsManualReview },
+                                                    ctxVerdict.reason.takeIf { ctxVerdict.needsManualReview },
+                                                ).filterNotNull().joinToString(" · ")
+
+                                                strictCandidates.add(
+                                                    scored.copy(
+                                                        score = cappedScore,
+                                                        needsManualReview = reviewRequired,
+                                                        reviewReason = reason,
+                                                    )
                                                 )
                                             }
-                                        val bestSnippet = EmailExtractorAndRanker.pickBestCandidate(rankedSnippet)
+                                        }
+
+                                        val bestSnippet = EmailExtractorAndRanker.pickBestCandidate(strictCandidates)
 
                                         outcome = outcome.copy(
                                             domain = verifiedDomain,
@@ -754,8 +897,11 @@ class ContactDiscoveryEngine(
                                                 email = bestSnippet.email,
                                                 source = EmailDiscoverySource.GOOGLE,
                                                 sourceUrl = bestSnippet.sourceUrl,
+                                                sourceField = bestSnippet.sourceField,
                                                 confidenceScore = bestSnippet.score,
                                                 validationStatus = bestSnippet.validationStatus,
+                                                needsManualReview = bestSnippet.needsManualReview,
+                                                reviewReason = bestSnippet.reviewReason,
                                                 failed = false,
                                                 failureReason = "",
                                             )
@@ -773,8 +919,11 @@ class ContactDiscoveryEngine(
                                                     email = bestSite.email,
                                                     source = if (bestSite.sourceType == "CAREERS_PAGE") EmailDiscoverySource.CAREERS_PAGE else EmailDiscoverySource.WEBSITE,
                                                     sourceUrl = bestSite.sourceUrl,
+                                                    sourceField = bestSite.sourceField,
                                                     confidenceScore = bestSite.score,
                                                     validationStatus = bestSite.validationStatus,
+                                                    needsManualReview = bestSite.needsManualReview,
+                                                    reviewReason = bestSite.reviewReason,
                                                     careerUrl = outcome.careerUrl.ifBlank { crawl.discoveredCareersUrl },
                                                     failed = false,
                                                     failureReason = "",
@@ -785,8 +934,11 @@ class ContactDiscoveryEngine(
                                     }.onFailure { err ->
                                         val msg = NetworkSecurityValidator.redactSecrets(err.localizedMessage ?: "Search failed")
                                         val lower = msg.lowercase()
+                                        val isNetErr = "timeout" in lower || "timed out" in lower || "network" in lower ||
+                                            "unknown host" in lower || "connect" in lower || "500" in lower ||
+                                            "502" in lower || "503" in lower || "504" in lower || "429" in lower
                                         stateMutex.withLock {
-                                            failedSearches++
+                                            if ("budget" !in lower) failedSearches++
                                             if (firstLookupError.isBlank()) firstLookupError = msg
                                             if ("401" in lower || "402" in lower || "403" in lower ||
                                                 "out of credits" in lower || "quota" in lower || "invalid" in lower
@@ -794,19 +946,22 @@ class ContactDiscoveryEngine(
                                                 fatalSearchError = true
                                             }
                                         }
-                                        outcome = outcome.copy(failed = true, failureReason = msg)
+                                        outcome = outcome.copy(failed = true, networkError = isNetErr, failureReason = msg)
                                     }
                                 }
                             }
 
-                            // STEP 7: Optional Hunter.io domain search (only when user provided API key)
-                            if (outcome.email.isBlank() && hasHunter && outcome.domain.isNotBlank()) {
+                            // STEP 7: Optional Hunter.io domain search (STRICTLY budget-gated — never runs when budget is 0!)
+                            if (outcome.email.isBlank() && hasHunter && outcome.domain.isNotBlank() &&
+                                budgetTracker.tryReserve(1)
+                            ) {
                                 val hunterBest = queryHunterDomainEmail(extraApiKeys.hunterApiKey.trim(), outcome.domain, candidate.companyName)
                                 if (hunterBest != null) {
                                     outcome = outcome.copy(
                                         email = hunterBest.email,
                                         source = EmailDiscoverySource.HUNTER,
                                         sourceUrl = "https://hunter.io/search/${outcome.domain}",
+                                        sourceField = "hunter.domainSearch",
                                         confidenceScore = hunterBest.score,
                                         validationStatus = hunterBest.validationStatus,
                                         failed = false,
@@ -816,29 +971,40 @@ class ContactDiscoveryEngine(
                                 }
                             }
 
-                            // Phase 6: Optional MX check & Hunter email verification (in DEEP mode)
+                            // Phase 6: DoH MX check & optional budget-gated Hunter email verification (in DEEP mode)
                             if (outcome.email.isNotBlank() && discoveryMode == EmailDiscoveryMode.DEEP) {
                                 val emailDomain = outcome.email.substringAfter('@', "")
                                 val mxOk = webCrawler.checkMxRecordViaDoH(emailDomain)
+                                val checkedAt = System.currentTimeMillis()
                                 if (mxOk == false) {
                                     outcome = outcome.copy(
                                         validationStatus = EmailValidationStatus.INVALID,
+                                        validationCheckedAtMs = checkedAt,
                                         confidenceScore = 0,
                                         failureReason = "Domain '$emailDomain' has no MX record.",
                                         email = "",
                                         source = EmailDiscoverySource.NONE,
                                     )
                                 } else {
-                                    val hunterVerified = if (discoveryMode.allowHunterVerification && extraApiKeys.hunterApiKey.isNotBlank()) {
+                                    val canVerifyHunter = discoveryMode.allowHunterVerification &&
+                                        extraApiKeys.hunterApiKey.isNotBlank() &&
+                                        !budgetTracker.isPaidDiscoveryDisabled() &&
+                                        budgetTracker.tryReserve(1)
+                                    val hunterVerified = if (canVerifyHunter) {
                                         verifyEmailViaHunter(extraApiKeys.hunterApiKey.trim(), outcome.email)
                                     } else false
+                                    // Never mark VERIFIED_BY_PROVIDER from syntax or MX checks alone
                                     val finalStatus = when {
                                         hunterVerified -> EmailValidationStatus.VERIFIED_BY_PROVIDER
+                                        mxOk == true && outcome.validationStatus != EmailValidationStatus.PUBLICLY_LISTED -> EmailValidationStatus.DOMAIN_VALID
                                         outcome.validationStatus == EmailValidationStatus.PUBLICLY_LISTED -> EmailValidationStatus.PUBLICLY_LISTED
                                         mxOk == true -> EmailValidationStatus.DOMAIN_VALID
                                         else -> EmailValidationStatus.UNVERIFIED
                                     }
-                                    outcome = outcome.copy(validationStatus = finalStatus)
+                                    outcome = outcome.copy(
+                                        validationStatus = finalStatus,
+                                        validationCheckedAtMs = checkedAt,
+                                    )
                                 }
                             }
 
@@ -887,52 +1053,133 @@ class ContactDiscoveryEngine(
             }
         }
 
-        // STEP 8: Apply discovered results back across all matching leads (preserving every job via application fallback)
-        val finalLeads = stage1.map { lead ->
+        // DEEP MODE VALIDATION: Run DoH MX + optional budget-gated Hunter verification on ALL emails
+        // (direct, cached, website, external page, AND search results) — never skip direct/cached emails!
+        val deepValidatedStage1 = if (discoveryMode == EmailDiscoveryMode.DEEP) {
+            coroutineScope {
+                stage1.map { lead ->
+                    if (lead.manualContactEdited || lead.contactEmail.isBlank() || lead.statusEnum == LeadStatus.FILTERED) {
+                        return@map async { lead }
+                    }
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            val emailDomain = lead.contactEmail.substringAfter('@', "")
+                            val mxOk = webCrawler.checkMxRecordViaDoH(emailDomain)
+                            val checkedAt = System.currentTimeMillis()
+                            if (mxOk == false) {
+                                lead.copy(
+                                    previousContactEmail = lead.contactEmail,
+                                    emailValidationStatus = EmailValidationStatus.INVALID.name,
+                                    lastValidationCheckedAtMs = checkedAt,
+                                    contactNeedsReview = true,
+                                    contactReviewReason = "Domain '$emailDomain' has no MX record.",
+                                    contactApprovalStatus = ApprovalStatus.NEEDS_REVIEW.name,
+                                )
+                            } else {
+                                val canVerify = discoveryMode.allowHunterVerification &&
+                                    extraApiKeys.hunterApiKey.isNotBlank() &&
+                                    !budgetTracker.isPaidDiscoveryDisabled() &&
+                                    budgetTracker.tryReserve(1)
+                                val hunterVerified = if (canVerify) {
+                                    verifyEmailViaHunter(extraApiKeys.hunterApiKey.trim(), lead.contactEmail)
+                                } else false
+                                val finalStatus = when {
+                                    hunterVerified -> EmailValidationStatus.VERIFIED_BY_PROVIDER
+                                    lead.validationStatusEnum == EmailValidationStatus.PUBLICLY_LISTED -> EmailValidationStatus.PUBLICLY_LISTED
+                                    mxOk == true -> EmailValidationStatus.DOMAIN_VALID
+                                    else -> EmailValidationStatus.UNVERIFIED
+                                }
+                                lead.copy(
+                                    emailValidationStatus = finalStatus.name,
+                                    lastValidationCheckedAtMs = checkedAt,
+                                )
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        } else stage1
+
+        // STEP 8: Apply discovered results back across all matching leads (preserving every job & application history)
+        val finalLeads = deepValidatedStage1.map { lead ->
             if (lead.manualContactEdited || lead.contactEmail.isNotBlank() ||
                 lead.statusEnum == LeadStatus.FILTERED || lead.statusEnum == LeadStatus.DUPLICATE
             ) {
                 return@map lead
             }
+            val key = leadKey(lead)
+            val prevEmail = previousEmailsByLeadKey[key].orEmpty()
             val companyKey = lead.normalizedCompany.ifBlank { lead.bestExternalLink }
-            val outcome = outcomesByKey[companyKey] ?: return@map lead
+            val outcome = outcomesByKey[companyKey] ?: run {
+                // If force-refresh could not run a lookup, keep previous contact rather than wiping it
+                if (prevEmail.isNotBlank()) {
+                    return@map lead.copy(contactEmail = prevEmail)
+                }
+                return@map lead
+            }
             val mergedCareer = lead.careerUrl.ifBlank { outcome.careerUrl }
             val mergedWebsite = lead.companyWebsite.ifBlank { outcome.websiteUrl }
+            val isTerminal = lead.statusEnum in terminalApplicationStatuses
+
             when {
                 outcome.email.isNotBlank() -> {
-                    val isDup = strictDuplicateGuard && outcome.email.lowercase() in emailedAddresses
+                    val isDup = strictDuplicateGuard && outcome.email.lowercase() in emailedAddresses && !isTerminal
+                    val changed = prevEmail.isNotBlank() && !prevEmail.equals(outcome.email, ignoreCase = true)
+                    val nextContactApproval = when {
+                        outcome.needsManualReview -> ApprovalStatus.NEEDS_REVIEW.name
+                        changed -> ApprovalStatus.PENDING.name
+                        else -> lead.contactApprovalStatus
+                    }
+                    val nextAppApproval = if (changed) ApprovalStatus.PENDING.name else lead.applicationApprovalStatus
                     lead.copy(
                         contactEmail = outcome.email,
+                        previousContactEmail = prevEmail.ifBlank { lead.previousContactEmail },
                         careerUrl = mergedCareer,
                         companyWebsite = mergedWebsite,
                         emailSource = outcome.source.name,
+                        emailSourceField = outcome.sourceField,
                         emailSourceUrl = outcome.sourceUrl.ifBlank { mergedCareer.ifBlank { lead.jobUrl } },
                         emailConfidenceScore = outcome.confidenceScore,
                         emailValidationStatus = outcome.validationStatus.name,
+                        contactNeedsReview = outcome.needsManualReview,
+                        contactReviewReason = outcome.reviewReason,
+                        contactApprovalStatus = nextContactApproval,
+                        applicationApprovalStatus = nextAppApproval,
                         lastEmailCheckedAtMs = nowMs,
+                        lastValidationCheckedAtMs = if (outcome.validationCheckedAtMs > 0L) outcome.validationCheckedAtMs else lead.lastValidationCheckedAtMs,
                         discoveryFailed = false,
-                        discoveryFailureReason = "",
-                        status = if (isDup) LeadStatus.DUPLICATE.name else LeadStatus.READY.name,
+                        discoveryFailureReason = if (changed) "Updated contact: $prevEmail → ${outcome.email}" else "",
+                        status = if (isTerminal) lead.status else if (isDup) LeadStatus.DUPLICATE.name else LeadStatus.READY.name,
                     )
                 }
+                // Temporary network error during force-refresh: ALWAYS preserve the previous contact!
+                prevEmail.isNotBlank() && outcome.networkError -> lead.copy(
+                    contactEmail = prevEmail,
+                    careerUrl = mergedCareer,
+                    companyWebsite = mergedWebsite,
+                    discoveryFailed = true,
+                    discoveryFailureReason = "Temporary error — kept previous contact (${outcome.failureReason})",
+                )
                 mergedCareer.isNotBlank() || lead.bestExternalLink.isNotBlank() -> {
                     if (lead.careerUrl.isBlank() && mergedCareer.isNotBlank()) careerPagesFound++
                     lead.copy(
+                        contactEmail = prevEmail, // Preserve previous contact if fresh check found none unless manually cleared
                         careerUrl = mergedCareer,
                         companyWebsite = mergedWebsite,
-                        emailValidationStatus = EmailValidationStatus.NO_EMAIL_FOUND.name,
+                        emailValidationStatus = if (prevEmail.isNotBlank()) lead.emailValidationStatus else EmailValidationStatus.NO_EMAIL_FOUND.name,
                         lastEmailCheckedAtMs = nowMs,
                         discoveryFailed = outcome.failed,
-                        discoveryFailureReason = outcome.failureReason,
-                        status = LeadStatus.CAREER_PAGE.name,
+                        discoveryFailureReason = if (prevEmail.isNotBlank()) "Refresh found no newer email; kept previous contact." else outcome.failureReason,
+                        status = if (isTerminal) lead.status else if (prevEmail.isNotBlank()) lead.status else LeadStatus.CAREER_PAGE.name,
                     )
                 }
                 else -> lead.copy(
+                    contactEmail = prevEmail,
                     companyWebsite = mergedWebsite,
-                    emailValidationStatus = EmailValidationStatus.NO_EMAIL_FOUND.name,
+                    emailValidationStatus = if (prevEmail.isNotBlank()) lead.emailValidationStatus else EmailValidationStatus.NO_EMAIL_FOUND.name,
                     lastEmailCheckedAtMs = nowMs,
-                    discoveryFailed = true,
-                    discoveryFailureReason = outcome.failureReason.ifBlank { "No public recruitment email found." },
+                    discoveryFailed = outcome.failed || prevEmail.isBlank(),
+                    discoveryFailureReason = if (prevEmail.isNotBlank()) "Refresh found no newer email; kept previous contact." else outcome.failureReason.ifBlank { "No public recruitment email found." },
                 )
             }
         }
@@ -947,6 +1194,7 @@ class ContactDiscoveryEngine(
         val diagnosticNote = when {
             firstLookupError.isNotBlank() -> "Lookup ($providerTag) note: $firstLookupError"
             discoveryMode == EmailDiscoveryMode.ECONOMY -> "Economy Mode: local extraction & cache only (0 paid credits)."
+            effectiveBudget == 0 && missingCompanies.isNotEmpty() -> "Paid discovery disabled (budget = 0). Used local & public website checks only."
             !hasAnySearchProvider && missingCompanies.isNotEmpty() && effectiveBudget > 0 ->
                 "Used website inspection ($websiteEmailsFound emails). Add Serper.dev, Google CSE, or Apify key for search enrichment."
             else ->
@@ -963,8 +1211,8 @@ class ContactDiscoveryEngine(
         val summary = CreditUsageSummary(
             jobsScraped = rawLeads.size,
             emailsFoundFree = directEmailsFound,
-            googleLookupsUsed = searchCallsUsed,
-            googleLookupCap = effectiveBudget,
+            googleLookupsUsed = budgetTracker.usedCount(),
+            googleLookupCap = budgetTracker.effectiveLimit(),
             careerPagesFound = careerPagesFound,
             sourceLabel = sourceLabel,
             note = diagnosticNote,
@@ -993,12 +1241,19 @@ class ContactDiscoveryEngine(
         extraApiKeys: ExtraApiKeys,
         apifyAccounts: List<ApifyAccount>,
         googleActorId: String,
+        budgetTracker: BillableBudgetTracker,
+        onFirstCompanySearch: suspend () -> Unit,
         onAccountOutOfCredits: suspend (String) -> Unit,
         onActiveAccountSwitched: suspend (String) -> Unit,
     ): Result<GoogleSnippetResult> {
         var lastErr: Throwable? = null
         for (attempt in 0..2) {
             currentCoroutineContext().ensureActive()
+            // Atomically reserve 1 billable request BEFORE every HTTP call including retries & fallbacks!
+            if (!budgetTracker.tryReserve(1)) {
+                return Result.failure(lastErr ?: Exception("Search budget limit reached (${budgetTracker.usedCount()}/${budgetTracker.effectiveLimit()})."))
+            }
+            if (attempt == 0) onFirstCompanySearch()
             val result: Result<GoogleSnippetResult> = when {
                 hasSerper -> querySerperSnippets(extraApiKeys.serperApiKey.trim(), query)
                 hasGoogleCse -> queryGoogleCseSnippets(
@@ -1100,17 +1355,21 @@ class ContactDiscoveryEngine(
                 val organic = root.optJSONArray("organic")
                 val textBuilder = StringBuilder()
                 val urls = mutableListOf<String>()
+                val organicItems = mutableListOf<SearchOrganicResult>()
                 if (organic != null) {
                     for (i in 0 until minOf(organic.length(), 5)) {
                         val o = organic.optJSONObject(i) ?: continue
+                        val title = o.safeOptString("title")
+                        val snippet = o.safeOptString("snippet")
                         val link = o.safeOptString("link")
                         if (link.isNotBlank()) urls.add(link)
-                        textBuilder.append(o.safeOptString("title")).append(' ')
-                        textBuilder.append(o.safeOptString("snippet")).append(' ')
+                        organicItems.add(SearchOrganicResult(title = title, snippet = snippet, url = link))
+                        textBuilder.append(title).append(' ')
+                        textBuilder.append(snippet).append(' ')
                         textBuilder.append(link).append('\n')
                     }
                 }
-                Result.success(GoogleSnippetResult(textBuilder.toString(), urls))
+                Result.success(GoogleSnippetResult(textBuilder.toString(), urls, organicItems))
             } catch (e: Exception) {
                 Result.failure(Exception(NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "Serper lookup failed.")))
             } finally {
@@ -1144,17 +1403,21 @@ class ContactDiscoveryEngine(
             val items = root.optJSONArray("items")
             val textBuilder = StringBuilder()
             val urls = mutableListOf<String>()
+            val organicItems = mutableListOf<SearchOrganicResult>()
             if (items != null) {
                 for (i in 0 until minOf(items.length(), 5)) {
                     val o = items.optJSONObject(i) ?: continue
+                    val title = o.safeOptString("title")
+                    val snippet = o.safeOptString("snippet")
                     val link = o.safeOptString("link")
                     if (link.isNotBlank()) urls.add(link)
-                    textBuilder.append(o.safeOptString("title")).append(' ')
-                    textBuilder.append(o.safeOptString("snippet")).append(' ')
+                    organicItems.add(SearchOrganicResult(title = title, snippet = snippet, url = link))
+                    textBuilder.append(title).append(' ')
+                    textBuilder.append(snippet).append(' ')
                     textBuilder.append(link).append('\n')
                 }
             }
-            Result.success(GoogleSnippetResult(textBuilder.toString(), urls))
+            Result.success(GoogleSnippetResult(textBuilder.toString(), urls, organicItems))
         } catch (e: Exception) {
             Result.failure(Exception(NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "Google CSE lookup failed.")))
         } finally {

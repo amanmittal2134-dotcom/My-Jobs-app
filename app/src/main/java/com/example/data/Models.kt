@@ -250,6 +250,14 @@ data class JobLead(
     val discoveryFailed: Boolean = false,
     val discoveryFailureReason: String = "",
     val manualContactEdited: Boolean = false,
+    // Stage 1 critical safety & approval metadata (backward-compatible defaults)
+    val contactApprovalStatus: String = "PENDING",
+    val applicationApprovalStatus: String = "PENDING",
+    val contactNeedsReview: Boolean = false,
+    val contactReviewReason: String = "",
+    val previousContactEmail: String = "",
+    val lastValidationCheckedAtMs: Long = 0L,
+    val emailSourceField: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
@@ -257,6 +265,10 @@ data class JobLead(
     val emailSourceEnum: EmailDiscoverySource get() = EmailDiscoverySource.fromRaw(emailSource)
     val statusEnum: LeadStatus get() = LeadStatus.fromRaw(status)
     val kanbanStage: KanbanStage get() = KanbanStage.fromLeadStatus(statusEnum)
+    val contactApprovalEnum: com.example.engine.ApprovalStatus
+        get() = com.example.engine.ApprovalStatus.fromRaw(contactApprovalStatus)
+    val applicationApprovalEnum: com.example.engine.ApprovalStatus
+        get() = com.example.engine.ApprovalStatus.fromRaw(applicationApprovalStatus)
     val validationStatusEnum: com.example.engine.EmailValidationStatus
         get() = when {
             emailValidationStatus.isNotBlank() -> com.example.engine.EmailValidationStatus.fromRaw(emailValidationStatus)

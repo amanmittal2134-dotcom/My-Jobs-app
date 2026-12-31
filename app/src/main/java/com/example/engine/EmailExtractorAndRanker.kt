@@ -60,10 +60,13 @@ object EmailExtractorAndRanker {
 
     val REJECTED_LOCAL_PREFIXES = listOf(
         "noreply", "no-reply", "no_reply", "donotreply", "do-not-reply",
-        "privacy", "abuse", "billing", "legal", "webmaster", "mailer-daemon",
-        "postmaster", "bounce", "unsubscribe", "notifications", "notification",
-        "newsletter", "security", "dpo", "gdpr", "compliance", "press", "media",
-        "investor", "investors", "pr", "support", "helpdesk", "customercare",
+        "privacy", "abuse", "billing", "invoice", "invoices", "finance", "accounts",
+        "legal", "webmaster", "mailer-daemon", "postmaster", "bounce", "unsubscribe",
+        "notifications", "notification", "newsletter", "security", "dpo", "gdpr",
+        "compliance", "press", "media", "investor", "investors", "pr", "support",
+        "help", "helpdesk", "customercare", "service", "feedback",
+        "marketing", "sales", "ads", "advertising", "sponsor", "partnerships",
+        "tracking", "track", "analytics", "telemetry", "events", "webinar",
         "example", "test", "yourname", "username", "name", "email", "user",
         "john.doe", "jane.doe", "someone", "abc", "xyz",
     )
@@ -442,7 +445,8 @@ object EmailExtractorAndRanker {
             .toList()
 
         return deduped.maxWithOrNull(
-            compareBy<RankedEmailCandidate> { it.score }
+            compareBy<RankedEmailCandidate> { if (!it.needsManualReview) 1 else 0 }
+                .thenBy { it.score }
                 .thenBy { if (HIGH_PRIORITY_RECRUITMENT_PREFIXES.any { p -> it.email.startsWith(p) }) 1 else 0 }
                 .thenBy { if (!it.isGenericContact) 1 else 0 }
                 .thenBy { if (it.sourceType == "TEXT") 1 else 0 }
@@ -461,18 +465,43 @@ object EmailExtractorAndRanker {
         verifiedDomain: String = "",
     ): List<RankedEmailCandidate> {
         val candidates = mutableListOf<RankedEmailCandidate>()
+        val postAuthorIdentifiers = extractAuthorIdentifiers(item)
 
-        fun addFromValue(raw: String, field: String, sourceType: String = "TEXT") {
+        fun addFromValue(
+            raw: String,
+            field: String,
+            sourceType: String = "TEXT",
+            isExplicitField: Boolean = false,
+            commentAuthorMatchesPostAuthor: Boolean? = null,
+        ) {
             if (raw.isBlank()) return
+            val normalizedForContext = normalizeContentForExtraction(raw)
             extractAllValidEmails(raw).forEach { email ->
+                val verdict = ContextualEmailClassifier.evaluateContext(
+                    email = email,
+                    surroundingText = normalizedForContext,
+                    sourceField = field,
+                    isExplicitRecruiterField = isExplicitField,
+                    commentAuthorMatchesPostAuthor = commentAuthorMatchesPostAuthor,
+                )
+                if (!verdict.accept) return@forEach
+
+                val base = scoreCandidate(
+                    email = email,
+                    sourceType = sourceType,
+                    sourceField = field,
+                    sourceUrl = sourceUrl,
+                    companyName = companyName,
+                    verifiedDomain = verifiedDomain,
+                )
+                if (base.score <= 0) return@forEach
+                val adjustedScore = (base.score + verdict.scoreAdjustment).coerceIn(1, 100)
                 candidates.add(
-                    scoreCandidate(
-                        email = email,
-                        sourceType = sourceType,
-                        sourceField = field,
-                        sourceUrl = sourceUrl,
-                        companyName = companyName,
-                        verifiedDomain = verifiedDomain,
+                    base.copy(
+                        score = adjustedScore,
+                        isExplicitRecruitment = base.isExplicitRecruitment || (isExplicitField && verdict.isRecruiterContext),
+                        needsManualReview = verdict.needsManualReview,
+                        reviewReason = if (verdict.needsManualReview) verdict.reason else "",
                     )
                 )
             }
@@ -482,7 +511,7 @@ object EmailExtractorAndRanker {
         EXPLICIT_EMAIL_FIELDS.forEach { key ->
             val v = item[key]
             if (v is String && v.isNotBlank() && !v.equals("null", ignoreCase = true)) {
-                addFromValue(v, key)
+                addFromValue(v, key, isExplicitField = true)
             }
         }
 
@@ -491,10 +520,10 @@ object EmailExtractorAndRanker {
             val list = item[key] as? List<*> ?: return@forEach
             list.take(15).forEachIndexed { idx, elem ->
                 when (elem) {
-                    is String -> addFromValue(elem, "$key[$idx]")
+                    is String -> addFromValue(elem, "$key[$idx]", isExplicitField = true)
                     is Map<*, *> -> {
                         val e = elem["email"] ?: elem["value"] ?: elem["address"]
-                        if (e is String) addFromValue(e, "$key[$idx].email")
+                        if (e is String) addFromValue(e, "$key[$idx].email", isExplicitField = true)
                     }
                 }
             }
@@ -506,16 +535,17 @@ object EmailExtractorAndRanker {
             "company", "hiringOrganization", "contactInfo", "contact", "posterProfile",
         ).forEach { objKey ->
             val nested = item[objKey] as? Map<*, *> ?: return@forEach
+            val explicitOwner = objKey in setOf("recruiter", "jobPoster", "hiringManager", "contactInfo", "contact")
             listOf("email", "contactEmail", "workEmail", "mail").forEach { subKey ->
                 val v = nested[subKey]
                 if (v is String && v.isNotBlank() && !v.equals("null", ignoreCase = true)) {
-                    addFromValue(v, "$objKey.$subKey")
+                    addFromValue(v, "$objKey.$subKey", isExplicitField = explicitOwner)
                 }
             }
             listOf("headline", "bio", "about", "description", "summary").forEach { subKey ->
                 val v = nested[subKey]
                 if (v is String && v.isNotBlank() && !v.equals("null", ignoreCase = true)) {
-                    addFromValue(v, "$objKey.$subKey")
+                    addFromValue(v, "$objKey.$subKey", isExplicitField = false)
                 }
             }
         }
@@ -524,7 +554,7 @@ object EmailExtractorAndRanker {
         ALL_DESCRIPTION_FIELDS.forEach { key ->
             val v = item[key]
             if (v is String && v.isNotBlank() && !v.equals("null", ignoreCase = true)) {
-                addFromValue(v, key)
+                addFromValue(v, key, isExplicitField = false)
             }
         }
 
@@ -533,20 +563,38 @@ object EmailExtractorAndRanker {
             val nested = item[key] as? Map<*, *> ?: return@forEach
             listOf("text", "description", "content", "summary", "email").forEach { subKey ->
                 val v = nested[subKey]
-                if (v is String && v.isNotBlank()) addFromValue(v, "$key.$subKey")
+                if (v is String && v.isNotBlank()) addFromValue(v, "$key.$subKey", isExplicitField = false)
             }
         }
 
-        // 6. Comments / replies (recruiters frequently post emails in the first comment)
+        // 6. Comments / replies — STRICT contextual filtering + author verification so job seekers are NEVER harvested
         listOf("comments", "topComments", "replies").forEach { key ->
             val arr = item[key] as? List<*> ?: return@forEach
             arr.take(20).forEachIndexed { idx, c ->
                 when (c) {
-                    is String -> addFromValue(c, "$key[$idx]")
+                    is String -> addFromValue(
+                        raw = c,
+                        field = "$key[$idx]",
+                        isExplicitField = false,
+                        commentAuthorMatchesPostAuthor = null,
+                    )
                     is Map<*, *> -> {
+                        val commentAuthorIds = extractCommentAuthorIdentifiers(c)
+                        val authorMatch: Boolean? = when {
+                            commentAuthorIds.isEmpty() || postAuthorIdentifiers.isEmpty() -> null
+                            commentAuthorIds.any { it in postAuthorIdentifiers } -> true
+                            else -> false
+                        }
                         listOf("text", "comment", "email", "body", "content").forEach { subKey ->
                             val v = c[subKey]
-                            if (v is String && v.isNotBlank()) addFromValue(v, "$key[$idx].$subKey")
+                            if (v is String && v.isNotBlank()) {
+                                addFromValue(
+                                    raw = v,
+                                    field = "$key[$idx].$subKey",
+                                    isExplicitField = false,
+                                    commentAuthorMatchesPostAuthor = authorMatch,
+                                )
+                            }
                         }
                     }
                 }
@@ -554,23 +602,73 @@ object EmailExtractorAndRanker {
         }
 
         // 7. Bounded recursive fallback for unusual Apify actor field names
+        // Skips comments/replies & unrelated metadata branches so rejected entries cannot sneak back in.
         val deepCollected = mutableListOf<Pair<String, String>>()
         collectStringsFromMapBounded(item, "", deepCollected, depth = 0, maxDepth = 4, maxItems = 40)
         deepCollected.forEach { (path, value) ->
-            addFromValue(value, path)
+            addFromValue(value, path, isExplicitField = false)
         }
 
-        // Deduplicate keeping highest score per email
+        // Deduplicate keeping highest score per email (and preferring non-review sources when equal)
         return candidates
             .filter { it.score > 0 }
             .groupBy { it.email }
-            .mapValues { (_, list) -> list.maxByOrNull { it.score }!! }
+            .mapValues { (_, list) ->
+                list.maxWithOrNull(
+                    compareBy<RankedEmailCandidate> { if (!it.needsManualReview) 1 else 0 }
+                        .thenBy { it.score }
+                        .thenBy { if (it.isExplicitRecruitment) 1 else 0 }
+                )!!
+            }
             .values
             .sortedWith(
-                compareByDescending<RankedEmailCandidate> { it.score }
+                compareByDescending<RankedEmailCandidate> { if (!it.needsManualReview) 1 else 0 }
+                    .thenByDescending { it.score }
                     .thenByDescending { if (it.isExplicitRecruitment) 1 else 0 }
             )
     }
+
+    private fun extractAuthorIdentifiers(item: Map<String, Any?>): Set<String> {
+        val ids = LinkedHashSet<String>()
+        fun addIfValid(v: Any?) {
+            val s = (v as? String)?.trim()?.lowercase().orEmpty()
+            if (s.length >= 3 && s != "null" && s != "undefined") ids.add(s)
+        }
+        listOf("authorName", "posterName", "recruiterName", "authorProfileUrl", "authorUrl", "authorId", "authorUrn").forEach {
+            addIfValid(item[it])
+        }
+        listOf("author", "poster", "recruiter", "jobPoster", "hiringManager").forEach { objKey ->
+            val m = item[objKey] as? Map<*, *> ?: return@forEach
+            listOf("name", "fullName", "username", "profileUrl", "url", "id", "urn", "publicIdentifier").forEach { k ->
+                addIfValid(m[k])
+            }
+        }
+        return ids
+    }
+
+    private fun extractCommentAuthorIdentifiers(comment: Map<*, *>): Set<String> {
+        val ids = LinkedHashSet<String>()
+        fun addIfValid(v: Any?) {
+            val s = (v as? String)?.trim()?.lowercase().orEmpty()
+            if (s.length >= 3 && s != "null" && s != "undefined") ids.add(s)
+        }
+        listOf("authorName", "userName", "username", "name", "authorUrl", "profileUrl", "authorId", "authorUrn").forEach {
+            addIfValid(comment[it])
+        }
+        listOf("author", "user", "actor", "commenter").forEach { objKey ->
+            val m = comment[objKey] as? Map<*, *> ?: return@forEach
+            listOf("name", "fullName", "username", "profileUrl", "url", "id", "urn", "publicIdentifier").forEach { k ->
+                addIfValid(m[k])
+            }
+        }
+        return ids
+    }
+
+    private val SKIP_RECURSIVE_KEYS = setOf(
+        "comments", "topcomments", "replies", "likes", "reactions", "commenters",
+        "tracking", "analytics", "telemetry", "billing", "invoice", "invoices",
+        "marketing", "privacy", "legal", "metadata", "debug", "raw",
+    )
 
     private fun collectStringsFromMapBounded(
         value: Any?,
@@ -593,7 +691,10 @@ object EmailExtractorAndRanker {
             is Map<*, *> -> {
                 for ((k, v) in value) {
                     if (out.size >= maxItems) break
-                    val nextPath = if (path.isBlank()) k.toString() else "$path.$k"
+                    val keyStr = k.toString()
+                    if (keyStr.lowercase() in SKIP_RECURSIVE_KEYS) continue
+                    val nextPath = if (path.isBlank()) keyStr else "$path.$keyStr"
+                    if (ContextualEmailClassifier.isUnrelatedMetadataField(nextPath)) continue
                     collectStringsFromMapBounded(v, nextPath, out, depth + 1, maxDepth, maxItems)
                 }
             }

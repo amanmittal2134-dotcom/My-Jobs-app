@@ -992,7 +992,8 @@ class RelayDeskViewModel(
                     existingCache = companyCache.value,
                     targetTitles = "",
                     targetExperience = "",
-                    maxGoogleLookups = _campaignForm.value.maxGoogleLookups.coerceAtLeast(companies.size).coerceAtMost(30),
+                    // Strictly honor the user-configured lookup budget (never auto-inflate; 0 disables paid discovery)
+                    maxGoogleLookups = _campaignForm.value.maxGoogleLookups.coerceAtLeast(0),
                     apifyAccounts = latestBundle.apifyAccounts,
                     googleActorId = preferences.value.googleSearchActorId,
                     sourceLabel = "Direct Lookup",
@@ -1061,17 +1062,112 @@ class RelayDeskViewModel(
 
     fun retrySingleLeadDiscovery(lead: JobLead) {
         if (lead.id.isBlank()) return
+        forceRefreshLeadContact(lead)
+    }
+
+    fun forceRefreshLeadContact(lead: JobLead) {
+        if (lead.id.isBlank()) return
+        if (lead.manualContactEdited) {
+            postInfo("This contact is manually locked. Edit it manually to change.")
+            return
+        }
         findMissingEmailsForExistingLeads(
             retryFailed = true,
             refreshExpired = true,
+            forceRefresh = true,
             targetLeadIds = setOf(lead.id),
         )
+    }
+
+    fun approveLeadContact(leadId: String) {
+        if (leadId.isBlank()) return
+        viewModelScope.launch {
+            val lead = leads.value.firstOrNull { it.id == leadId } ?: return@launch
+            if (lead.contactEmail.isBlank()) {
+                postError("Cannot approve contact: no email address found.")
+                return@launch
+            }
+            val check = com.example.engine.EmailExtractorAndRanker.validateEmailSyntaxAndDomain(lead.contactEmail)
+            if (!check.syntaxValid || !check.domainValid || check.disposable ||
+                com.example.engine.ContextualEmailClassifier.isNonRecruitmentLocalPart(lead.contactEmail)
+            ) {
+                postError("Cannot approve invalid or non-recruitment email (${lead.contactEmail}).")
+                return@launch
+            }
+            repository.updateLeadFields(
+                leadId,
+                mapOf(
+                    "contactApprovalStatus" to com.example.engine.ApprovalStatus.APPROVED.name,
+                    "contactNeedsReview" to false,
+                    "contactReviewReason" to "",
+                )
+            ).onSuccess {
+                postSuccess("Approved contact ${lead.contactEmail}.")
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Could not approve contact."))
+            }
+        }
+    }
+
+    fun rejectLeadContact(leadId: String) {
+        if (leadId.isBlank()) return
+        viewModelScope.launch {
+            repository.updateLeadFields(
+                leadId,
+                mapOf(
+                    "contactApprovalStatus" to com.example.engine.ApprovalStatus.REJECTED.name,
+                    "applicationApprovalStatus" to com.example.engine.ApprovalStatus.PENDING.name,
+                )
+            ).onSuccess {
+                postInfo("Rejected contact — excluded from automated queue.")
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Could not reject contact."))
+            }
+        }
+    }
+
+    fun approveLeadApplication(leadId: String) {
+        if (leadId.isBlank()) return
+        viewModelScope.launch {
+            val lead = leads.value.firstOrNull { it.id == leadId } ?: return@launch
+            if (lead.contactApprovalEnum != com.example.engine.ApprovalStatus.APPROVED) {
+                postInfo("Approve the recipient contact first before approving this application.")
+                return@launch
+            }
+            repository.updateLeadFields(
+                leadId,
+                mapOf(
+                    "applicationApprovalStatus" to com.example.engine.ApprovalStatus.APPROVED.name,
+                )
+            ).onSuccess {
+                postSuccess("Approved application for ${lead.companyName.ifBlank { lead.jobTitle }}.")
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Could not approve application."))
+            }
+        }
+    }
+
+    fun rejectLeadApplication(leadId: String) {
+        if (leadId.isBlank()) return
+        viewModelScope.launch {
+            repository.updateLeadFields(
+                leadId,
+                mapOf(
+                    "applicationApprovalStatus" to com.example.engine.ApprovalStatus.REJECTED.name,
+                )
+            ).onSuccess {
+                postInfo("Application approval withdrawn.")
+            }.onFailure { err ->
+                postError(err.toFriendlyMessage("Could not reject application."))
+            }
+        }
     }
 
     fun findMissingEmailsForExistingLeads(
         retryFailed: Boolean = false,
         refreshExpired: Boolean = false,
         targetLeadIds: Set<String>? = null,
+        forceRefresh: Boolean = false,
     ) {
         val nowMs = System.currentTimeMillis()
         val cacheByNorm = companyCache.value.associateBy { it.normalizedCompany }
@@ -1091,7 +1187,7 @@ class RelayDeskViewModel(
                     nowMs = nowMs,
                 )
             }
-            missingEmail || failedRetryable || expiredRefreshable
+            missingEmail || failedRetryable || expiredRefreshable || forceRefresh
         }
         if (candidates.isEmpty()) {
             postInfo("No matching leads need email discovery right now.")
@@ -1105,7 +1201,11 @@ class RelayDeskViewModel(
         activeDiscoveryJob = viewModelScope.launch {
             _isCampaignRunning.value = true
             _isDiscoveryRunning.value = true
-            _campaignProgressLabel.value = "Finding emails for ${candidates.size} leads (${_campaignForm.value.discoveryMode.shortLabel})..."
+            _campaignProgressLabel.value = if (forceRefresh) {
+                "Force-refreshing ${candidates.size} contact(s) (${_campaignForm.value.discoveryMode.shortLabel})..."
+            } else {
+                "Finding emails for ${candidates.size} leads (${_campaignForm.value.discoveryMode.shortLabel})..."
+            }
             try {
                 val latestBundle = secretStore.getBundle()
                 val enriched = contactDiscovery.enrichLeadsCreditEfficiently(
@@ -1114,46 +1214,74 @@ class RelayDeskViewModel(
                     existingCache = companyCache.value,
                     targetTitles = "",
                     targetExperience = "",
-                    maxGoogleLookups = _campaignForm.value.maxGoogleLookups,
+                    maxGoogleLookups = _campaignForm.value.maxGoogleLookups.coerceAtLeast(0),
                     apifyAccounts = latestBundle.apifyAccounts,
                     googleActorId = preferences.value.googleSearchActorId,
-                    sourceLabel = "Missing Email Finder",
+                    sourceLabel = if (forceRefresh) "Force Refresh" else "Missing Email Finder",
                     applyRelevanceFilter = false,
                     extraApiKeys = latestBundle.extraApiKeys,
                     strictDuplicateGuard = preferences.value.strictDuplicateGuard,
                     discoveryMode = _campaignForm.value.discoveryMode,
                     retryFailedCache = retryFailed,
                     refreshExpiredCache = refreshExpired,
+                    forceRefresh = forceRefresh,
                     onProgress = { _discoveryProgress.value = it },
                     onAccountOutOfCredits = { markApifyAccountOutOfCredits(it) },
                     onActiveAccountSwitched = { setActiveApifyAccount(it) },
+                )
+                val terminalStatuses = setOf(
+                    LeadStatus.SENT,
+                    LeadStatus.REPLIED,
+                    LeadStatus.INTERVIEWING,
+                    LeadStatus.OFFER,
+                    LeadStatus.APPLIED_MANUAL,
+                    LeadStatus.REJECTED,
                 )
                 var updatedCount = 0
                 var foundEmailsCount = 0
                 enriched.leads.forEach { lead ->
                     if (lead.id.isNotBlank() && !lead.manualContactEdited) {
+                        val original = candidates.firstOrNull { it.id == lead.id }
+                        // Never overwrite or regress existing application history on terminal leads
+                        val safeStatus = if (original != null && original.statusEnum in terminalStatuses) {
+                            original.status
+                        } else {
+                            lead.status
+                        }
                         val nextHistory = KanbanCsvExporter.appendHistory(
-                            existing = lead.stageHistory,
-                            stage = lead.kanbanStage,
-                            status = lead.statusEnum,
+                            existing = original?.stageHistory ?: lead.stageHistory,
+                            stage = KanbanStage.fromLeadStatus(LeadStatus.fromRaw(safeStatus)),
+                            status = LeadStatus.fromRaw(safeStatus),
                             detail = when {
-                                lead.contactEmail.isNotBlank() -> "Email found (${lead.emailSourceEnum.label}): ${lead.contactEmail}"
+                                lead.previousContactEmail.isNotBlank() &&
+                                    lead.contactEmail.isNotBlank() &&
+                                    !lead.previousContactEmail.equals(lead.contactEmail, ignoreCase = true) ->
+                                    "Contact updated: ${lead.previousContactEmail} → ${lead.contactEmail}"
+                                lead.contactEmail.isNotBlank() ->
+                                    "Email checked (${lead.emailSourceEnum.label}): ${lead.contactEmail}"
                                 lead.careerUrl.isNotBlank() -> "Career link updated"
                                 else -> "Checked (${lead.discoveryFailureReason.ifBlank { "no email found" }})"
                             },
                         )
                         val fields = mutableMapOf<String, Any>(
                             "contactEmail" to lead.contactEmail,
+                            "previousContactEmail" to lead.previousContactEmail,
                             "careerUrl" to lead.careerUrl,
                             "companyWebsite" to lead.companyWebsite,
                             "emailSource" to lead.emailSource,
+                            "emailSourceField" to lead.emailSourceField,
                             "emailSourceUrl" to lead.emailSourceUrl,
                             "emailConfidenceScore" to lead.emailConfidenceScore,
                             "emailValidationStatus" to lead.emailValidationStatus,
+                            "contactNeedsReview" to lead.contactNeedsReview,
+                            "contactReviewReason" to lead.contactReviewReason,
+                            "contactApprovalStatus" to lead.contactApprovalStatus,
+                            "applicationApprovalStatus" to lead.applicationApprovalStatus,
                             "lastEmailCheckedAtMs" to lead.lastEmailCheckedAtMs,
+                            "lastValidationCheckedAtMs" to lead.lastValidationCheckedAtMs,
                             "discoveryFailed" to lead.discoveryFailed,
                             "discoveryFailureReason" to lead.discoveryFailureReason,
-                            "status" to lead.status,
+                            "status" to safeStatus,
                             "stageHistory" to nextHistory,
                         )
                         repository.updateLeadFields(lead.id, fields)
@@ -1292,13 +1420,29 @@ class RelayDeskViewModel(
             }
             if (cleanWebsite.isNotBlank()) fields["companyWebsite"] = cleanWebsite.take(450)
             if (cleanEmail.isNotBlank()) {
+                val existing = leads.value.firstOrNull { it.id == leadId }
+                val emailChanged = existing != null && !existing.contactEmail.equals(cleanEmail, ignoreCase = true)
+                if (emailChanged && existing != null) {
+                    fields["previousContactEmail"] = existing.contactEmail.take(240)
+                    // Invalidate prior approvals whenever recipient email changes
+                    fields["contactApprovalStatus"] = com.example.engine.ApprovalStatus.PENDING.name
+                    fields["applicationApprovalStatus"] = com.example.engine.ApprovalStatus.PENDING.name
+                }
                 fields["contactEmail"] = cleanEmail.take(240)
                 fields["emailSource"] = EmailDiscoverySource.MANUAL.name
                 fields["emailValidationStatus"] = com.example.engine.EmailValidationStatus.UNVERIFIED.name
                 fields["emailConfidenceScore"] = 100
+                fields["contactNeedsReview"] = false
+                fields["contactReviewReason"] = ""
                 fields["discoveryFailed"] = false
                 fields["discoveryFailureReason"] = ""
-                fields["status"] = LeadStatus.READY.name
+                val isTerminal = existing != null && existing.statusEnum in setOf(
+                    LeadStatus.SENT, LeadStatus.REPLIED, LeadStatus.INTERVIEWING,
+                    LeadStatus.OFFER, LeadStatus.APPLIED_MANUAL, LeadStatus.REJECTED,
+                )
+                if (!isTerminal) {
+                    fields["status"] = LeadStatus.READY.name
+                }
             }
             repository.updateLeadFields(leadId, fields)
                 .onSuccess { postSuccess("Saved manual contact (protected from automated overwrite).") }
@@ -1773,14 +1917,27 @@ class RelayDeskViewModel(
                 if (leadId.isBlank()) {
                     postInfo("Select a scraped lead or switch to Paste Job Description to save.")
                 } else {
-                    repository.updateLeadFields(
-                        leadId,
-                        mapOf(
-                            "draftSubject" to snapshot.draftSubject.take(300),
-                            "draftBody" to snapshot.draftBody.take(15_000),
+                    // Invalidate prior application approval whenever subject/body is edited after approval
+                    val existing = leads.value.firstOrNull { it.id == leadId }
+                    val contentChanged = existing != null && (
+                        existing.draftSubject != snapshot.draftSubject ||
+                            existing.draftBody != snapshot.draftBody
                         )
-                    ).onSuccess {
-                        postSuccess("Saved AI cover letter draft to lead.")
+                    val updateMap = mutableMapOf<String, Any>(
+                        "draftSubject" to snapshot.draftSubject.take(300),
+                        "draftBody" to snapshot.draftBody.take(15_000),
+                    )
+                    if (contentChanged && existing?.applicationApprovalEnum == com.example.engine.ApprovalStatus.APPROVED) {
+                        updateMap["applicationApprovalStatus"] = com.example.engine.ApprovalStatus.PENDING.name
+                    }
+                    repository.updateLeadFields(leadId, updateMap).onSuccess {
+                        postSuccess(
+                            if (contentChanged && existing?.applicationApprovalEnum == com.example.engine.ApprovalStatus.APPROVED) {
+                                "Draft saved — please re-approve application before auto-send."
+                            } else {
+                                "Saved AI cover letter draft to lead."
+                            }
+                        )
                     }.onFailure { err ->
                         postError(err.toFriendlyMessage("Could not save cover letter draft."))
                     }
@@ -1922,14 +2079,78 @@ class RelayDeskViewModel(
         }
     }
 
-    // --- 5-MINUTE COOLDOWN AUTO-SENDER QUEUE ---
+    // --- 5-MINUTE COOLDOWN AUTO-SENDER QUEUE (GATED BY ALL 10 SEND APPROVAL CHECKS) ---
+
+    private fun evaluateQueueEligibility(
+        lead: JobLead,
+        allLeads: List<JobLead>,
+        hasDefaultResume: Boolean,
+    ): com.example.engine.SendEligibilityResult {
+        val emailCheck = com.example.engine.EmailExtractorAndRanker.validateEmailSyntaxAndDomain(lead.contactEmail)
+        val duplicateSent = allLeads.any { other ->
+            other.id != lead.id &&
+                other.statusEnum in setOf(
+                    LeadStatus.SENT,
+                    LeadStatus.REPLIED,
+                    LeadStatus.INTERVIEWING,
+                    LeadStatus.OFFER,
+                    LeadStatus.APPLIED_MANUAL,
+                ) &&
+                (
+                    (lead.normalizedCompany.isNotBlank() && other.normalizedCompany == lead.normalizedCompany) ||
+                        (lead.contactEmail.isNotBlank() && other.contactEmail.equals(lead.contactEmail, ignoreCase = true))
+                    )
+        }
+        val bouncedOrRejected = lead.statusEnum in setOf(LeadStatus.BOUNCED, LeadStatus.REJECTED) ||
+            allLeads.any { other ->
+                other.id != lead.id &&
+                    other.statusEnum in setOf(LeadStatus.BOUNCED, LeadStatus.REJECTED) &&
+                    lead.contactEmail.isNotBlank() &&
+                    other.contactEmail.equals(lead.contactEmail, ignoreCase = true)
+            }
+        return com.example.engine.SendApprovalGate.evaluate(
+            com.example.engine.SendGateInput(
+                recipientEmail = lead.contactEmail,
+                emailSyntaxValid = emailCheck.syntaxValid,
+                emailDomainValid = emailCheck.domainValid,
+                emailDisposable = emailCheck.disposable,
+                emailValidationStatus = lead.validationStatusEnum,
+                contactApprovalStatus = lead.contactApprovalEnum,
+                applicationApprovalStatus = lead.applicationApprovalEnum,
+                contactNeedsReview = lead.contactNeedsReview,
+                isRecipientRelevant = lead.statusEnum != LeadStatus.FILTERED && !lead.contactNeedsReview,
+                jobAvailable = lead.statusEnum == LeadStatus.READY,
+                isDuplicateApplication = duplicateSent,
+                hasResumeAttached = hasDefaultResume,
+                resumeRequired = true,
+                subject = lead.draftSubject,
+                body = lead.draftBody,
+                hasPreviousBounceOrRejection = bouncedOrRejected,
+                jobTitle = lead.jobTitle,
+                companyName = lead.companyName,
+            )
+        )
+    }
+
+    private fun eligibleQueueLeads(): List<JobLead> {
+        val all = leads.value
+        val hasResume = getDefaultResume() != null
+        return all.filter { lead ->
+            evaluateQueueEligibility(lead, all, hasResume).allowed
+        }
+    }
 
     fun toggleQueuePauseResume() {
         val state = _queueState.value
         if (!state.active) {
-            val ready = leads.value.filter { it.statusEnum == LeadStatus.READY && it.contactEmail.isNotBlank() }
-            if (ready.isEmpty()) {
-                postInfo("No leads in Ready to Email queue yet.")
+            val eligible = eligibleQueueLeads()
+            if (eligible.isEmpty()) {
+                val readyCount = leads.value.count { it.statusEnum == LeadStatus.READY && it.contactEmail.isNotBlank() }
+                if (readyCount > 0) {
+                    postInfo("$readyCount ready lead(s) need Contact Approval, Application Approval, resume, subject & body before auto-send.")
+                } else {
+                    postInfo("No leads in Ready to Email queue yet.")
+                }
                 return
             }
             startCooldownQueue(_campaignForm.value.maxEmailsCap)
@@ -1954,7 +2175,7 @@ class RelayDeskViewModel(
                 it.copy(
                     active = true,
                     paused = false,
-                    lastActionMessage = "Auto-Sender active (${preferences.value.cooldownMinutes}-min spacing).",
+                    lastActionMessage = "Auto-Sender active (${preferences.value.cooldownMinutes}-min spacing, approval-gated).",
                 )
             }
 
@@ -1963,9 +2184,7 @@ class RelayDeskViewModel(
                     delay(1_000L)
                 }
 
-                val readyList = leads.value.filter {
-                    it.statusEnum == LeadStatus.READY && it.contactEmail.isNotBlank()
-                }
+                val readyList = eligibleQueueLeads()
                 if (readyList.isEmpty()) {
                     _queueState.update {
                         it.copy(
@@ -1974,45 +2193,43 @@ class RelayDeskViewModel(
                             remainingCooldownSeconds = 0,
                             nextLeadTitle = "",
                             nextLeadCompany = "",
-                            lastActionMessage = "Queue finished — $sentInBatch applications sent.",
+                            lastActionMessage = if (sentInBatch > 0) {
+                                "Queue finished — $sentInBatch approved application(s) sent."
+                            } else {
+                                "Stopped — no leads pass all 10 send-approval checks."
+                            },
                         )
                     }
                     return@launch
                 }
 
                 val nextLead = readyList.first()
+                val recheck = evaluateQueueEligibility(nextLead, leads.value, getDefaultResume() != null)
+                if (!recheck.allowed) {
+                    _queueState.update {
+                        it.copy(lastActionMessage = "Skipped ${nextLead.companyName}: ${recheck.blockingReasons.firstOrNull().orEmpty()}")
+                    }
+                    delay(500L)
+                    continue
+                }
+
                 _queueState.update {
                     it.copy(
                         queuedCount = readyList.size,
                         nextLeadTitle = nextLead.jobTitle,
                         nextLeadCompany = nextLead.companyName,
-                        lastActionMessage = "Drafting & sending to ${nextLead.companyName.ifBlank { nextLead.contactEmail }}...",
+                        lastActionMessage = "Sending approved application to ${nextLead.companyName.ifBlank { nextLead.contactEmail }}...",
                     )
                 }
 
-                // Draft tailored cover letter if not drafted yet
-                var subject = nextLead.draftSubject
-                var body = nextLead.draftBody
-                if (subject.isBlank() || body.isBlank()) {
-                    val provider = resolveProviderForTask(AiTaskType.OUTREACH_WRITER)
-                    val draft = aiService.generateTailoredOutreach(
-                        lead = nextLead,
-                        resume = getDefaultResume(),
-                        prefs = preferences.value,
-                        selectedProvider = provider,
-                        training = aiTrainingProfile.value,
-                    ).getOrNull()
-                    if (draft != null) {
-                        subject = draft.subject
-                        body = draft.body
-                    } else {
-                        val senderName = preferences.value.senderFullName.ifBlank { "Applicant" }
-                        subject = "Application for ${nextLead.jobTitle} — $senderName"
-                        body = "Hi ${nextLead.contactName.ifBlank { "Hiring Team" }},\n\nI am applying for the ${nextLead.jobTitle} role at ${nextLead.companyName}. My resume is attached for your review.\n\n${preferences.value.senderSignature.ifBlank { "Best regards,\n$senderName" }}"
-                    }
-                }
-
-                val sendRes = performSendForLead(nextLead, nextLead.contactEmail, subject, body, attachDefaultResume = true)
+                // Auto-send NEVER silently rewrites an approved draft; send the exact approved subject & body!
+                val sendRes = performSendForLead(
+                    lead = nextLead,
+                    toEmail = nextLead.contactEmail,
+                    subject = nextLead.draftSubject,
+                    body = nextLead.draftBody,
+                    attachDefaultResume = true,
+                )
                 if (sendRes.isFailure) {
                     val msg = sendRes.exceptionOrNull()?.toFriendlyMessage("Auto-send stopped.") ?: "Auto-send failed."
                     _queueState.update {
@@ -2025,12 +2242,12 @@ class RelayDeskViewModel(
                 sentInBatch++
                 if (sentInBatch >= maxEmailsCap) break
 
-                // Enforce strict 5-minute cooldown countdown between automated emails
+                // Enforce strict cooldown countdown between automated emails
                 for (sec in cooldownSeconds downTo 1) {
                     while (_queueState.value.paused) {
                         delay(1_000L)
                     }
-                    val remainingReady = leads.value.count { it.statusEnum == LeadStatus.READY && it.contactEmail.isNotBlank() }
+                    val remainingReady = eligibleQueueLeads().size
                     if (remainingReady == 0) break
                     _queueState.update {
                         it.copy(
