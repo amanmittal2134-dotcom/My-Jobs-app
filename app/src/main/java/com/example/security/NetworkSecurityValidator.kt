@@ -102,6 +102,33 @@ object NetworkSecurityValidator {
     }
 
     /**
+     * Validates an http:// or https:// URL strictly on a public non-private host for safe manual redirect following.
+     */
+    fun validatePublicUrlAnyHttpScheme(rawUrl: String, resolveDns: Boolean = true): Result<URI> {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) {
+            return Result.failure(IllegalArgumentException("Endpoint URL cannot be blank."))
+        }
+        val uri = try {
+            URI(trimmed)
+        } catch (_: Exception) {
+            return Result.failure(IllegalArgumentException("Malformed URL format."))
+        }
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "https" && scheme != "http") {
+            return Result.failure(IllegalArgumentException("Only http:// or https:// URLs are allowed."))
+        }
+        if (!uri.userInfo.isNullOrBlank()) {
+            return Result.failure(IllegalArgumentException("URLs with embedded credentials are not allowed."))
+        }
+        val host = uri.host?.trim()?.lowercase().orEmpty()
+        if (host.isBlank()) {
+            return Result.failure(IllegalArgumentException("URL is missing a valid hostname."))
+        }
+        return validatePublicHost(host, resolveDns = resolveDns).map { uri }
+    }
+
+    /**
      * Checks that a scraped or external URL is safe to open in a browser via Intent.ACTION_VIEW.
      * Strictly allows http:// and https:// with a public host; blocks intent://, file://,
      * content://, tel:, sms:, javascript:, data:, and local/private targets.

@@ -97,6 +97,10 @@ import com.example.data.OutreachQueueState
 import com.example.data.ResumeRecord
 import com.example.data.SortOption
 import com.example.engine.ApifyNormalizer
+import com.example.engine.DiscoveryLeadFilter
+import com.example.engine.DiscoveryProgressStats
+import com.example.engine.EmailDiscoveryMode
+import com.example.engine.EmailValidationStatus
 import com.example.engine.SalaryAnalyticsEngine
 import com.example.security.NetworkSecurityValidator
 import com.example.ui.theme.LocalDesignTokens
@@ -125,10 +129,19 @@ fun LeadsScreen(
     campaignForm: CampaignFormState,
     isBusy: Boolean,
     isAiBusy: Boolean,
+    discoveryProgress: DiscoveryProgressStats = DiscoveryProgressStats(),
+    isDiscoveryRunning: Boolean = false,
+    pendingResumeCount: Int = 0,
     onToggleQueuePause: () -> Unit,
     onLaunchBoardScrape: (JobSourcePlatform) -> Unit,
     onDirectCompanyLookup: (String, String) -> Unit,
-    onFindMissingEmails: () -> Unit,
+    onFindMissingEmails: (Boolean, Boolean, Set<String>?) -> Unit = { _, _, _ -> },
+    onCancelDiscovery: () -> Unit = {},
+    onResumeDiscovery: () -> Unit = {},
+    onRetrySingleLead: (JobLead) -> Unit = {},
+    onReprocessDataset: () -> Unit = {},
+    onUpdateDiscoveryMode: (EmailDiscoveryMode) -> Unit = {},
+    onUpdateManualContact: (String, String, String, String) -> Unit = { _, _, _, _ -> },
     onLoadLatestRun: () -> Unit,
     onClearLeads: () -> Unit,
     onUpdateCompanyName: (String, String) -> Unit,
@@ -158,12 +171,18 @@ fun LeadsScreen(
     var experienceFilter by remember { mutableStateOf(ExperienceBandFilter.ALL) }
     var platformFilter by remember { mutableStateOf<JobSourcePlatform?>(null) }
     var statusFilter by remember { mutableStateOf<LeadStatus?>(null) }
+    var discoveryFilter by remember { mutableStateOf(DiscoveryLeadFilter.ALL) }
 
     var showFiltersAndTools by remember { mutableStateOf(false) }
     var showDirectLookupDialog by remember { mutableStateOf(false) }
+    var showFindMissingDialog by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var inspectingLead by remember { mutableStateOf<JobLead?>(null) }
     var sendingLead by remember { mutableStateOf<JobLead?>(null) }
+    var emailSourceLead by remember { mutableStateOf<JobLead?>(null) }
+    var editingContactLead by remember { mutableStateOf<JobLead?>(null) }
+    var multiSelectMode by remember { mutableStateOf(false) }
+    var selectedLeadIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val readyLeads = remember(leads) {
         leads.filter { it.statusEnum == LeadStatus.READY && it.contactEmail.isNotBlank() }
@@ -173,6 +192,12 @@ fun LeadsScreen(
     }
     val linkLeads = remember(leads) {
         leads.filter { it.bestExternalLink.isNotBlank() }
+    }
+    val missingEmailCount = remember(leads) {
+        leads.count { !it.manualContactEdited && it.contactEmail.isBlank() && it.statusEnum in setOf(LeadStatus.NO_EMAIL, LeadStatus.CAREER_PAGE) }
+    }
+    val failedDiscoveryCount = remember(leads) {
+        leads.count { it.discoveryFailed && it.contactEmail.isBlank() }
     }
     val salaryLeadsCount = remember(leads) {
         leads.count { SalaryAnalyticsEngine.parseOfferedSalary(it) != null }
@@ -189,11 +214,13 @@ fun LeadsScreen(
         experienceFilter,
         platformFilter,
         statusFilter,
+        discoveryFilter,
     ) {
-        val base = when (selectedSection) {
-            0 -> readyLeads
-            1 -> phoneLeads
-            2 -> linkLeads
+        val base = when {
+            discoveryFilter != DiscoveryLeadFilter.ALL && selectedSection in 0..3 -> leads
+            selectedSection == 0 -> readyLeads
+            selectedSection == 1 -> phoneLeads
+            selectedSection == 2 -> linkLeads
             else -> if (statusFilter != null) leads.filter { it.statusEnum == statusFilter } else leads
         }
         val q = searchQuery.trim().lowercase()
@@ -207,11 +234,23 @@ fun LeadsScreen(
                 q in lead.bestExternalLink.lowercase()
             val matchesPlatform = platformFilter == null || lead.platformEnum == platformFilter
             val matchesExp = matchesExperienceBand(lead, experienceFilter)
-            matchesQuery && matchesPlatform && matchesExp
+            val matchesDiscovery = when (discoveryFilter) {
+                DiscoveryLeadFilter.ALL -> true
+                DiscoveryLeadFilter.WITH_EMAILS -> lead.contactEmail.isNotBlank()
+                DiscoveryLeadFilter.WITHOUT_EMAILS -> lead.contactEmail.isBlank()
+                DiscoveryLeadFilter.DIRECT_RECRUITMENT -> lead.contactEmail.isNotBlank() &&
+                    (lead.emailSourceEnum == EmailDiscoverySource.TEXT || lead.emailSourceEnum == EmailDiscoverySource.EXTERNAL_JOB_PAGE || lead.emailConfidenceScore >= 90)
+                DiscoveryLeadFilter.VERIFIED_EMAILS -> lead.validationStatusEnum == EmailValidationStatus.VERIFIED_BY_PROVIDER
+                DiscoveryLeadFilter.CAREERS_PAGE -> lead.careerUrl.isNotBlank() || lead.companyWebsite.isNotBlank()
+                DiscoveryLeadFilter.READY_TO_APPLY -> lead.contactEmail.isNotBlank() || lead.bestExternalLink.isNotBlank()
+                DiscoveryLeadFilter.DISCOVERY_FAILED -> lead.discoveryFailed
+            }
+            matchesQuery && matchesPlatform && matchesExp && matchesDiscovery
         }
         when (sortOption) {
             SortOption.TOP_MATCH, SortOption.BOTH -> filtered.sortedWith(
                 compareByDescending<JobLead> { it.aiMatchScore }
+                    .thenByDescending { it.emailConfidenceScore }
                     .thenByDescending { it.createdAt?.toDate()?.time ?: 0L }
             )
             SortOption.DATE -> filtered.sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
@@ -243,6 +282,7 @@ fun LeadsScreen(
     val activeFilterCount = (if (experienceFilter != ExperienceBandFilter.ALL) 1 else 0) +
         (if (platformFilter != null) 1 else 0) +
         (if (statusFilter != null) 1 else 0) +
+        (if (discoveryFilter != DiscoveryLeadFilter.ALL) 1 else 0) +
         (if (sortOption != SortOption.TOP_MATCH) 1 else 0)
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -368,6 +408,26 @@ fun LeadsScreen(
                     }
                 }
 
+                // Phase 9: 7 Recruitment Email Discovery Filters
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DiscoveryLeadFilter.entries.forEach { df ->
+                        FilterChip(
+                            selected = discoveryFilter == df,
+                            onClick = { discoveryFilter = if (discoveryFilter == df) DiscoveryLeadFilter.ALL else df },
+                            shape = tokens.chipShape,
+                            label = { Text(df.label, maxLines = 1) },
+                            modifier = Modifier.testTag("leads_discovery_filter_${df.name.lowercase()}"),
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -376,18 +436,32 @@ fun LeadsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     AssistChip(
+                        onClick = { showFindMissingDialog = true },
+                        enabled = !isBusy && !isDiscoveryRunning,
+                        label = {
+                            Text(
+                                if (selectedLeadIds.isNotEmpty()) "Find Emails (${selectedLeadIds.size})"
+                                else "Find Missing Emails ($missingEmailCount)"
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Default.FindInPage, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("find_missing_emails_chip"),
+                    )
+                    AssistChip(
+                        onClick = {
+                            multiSelectMode = !multiSelectMode
+                            if (!multiSelectMode) selectedLeadIds = emptySet()
+                        },
+                        label = { Text(if (multiSelectMode) "Done Selecting (${selectedLeadIds.size})" else "Select Leads") },
+                        leadingIcon = { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.testTag("toggle_multiselect_chip"),
+                    )
+                    AssistChip(
                         onClick = { showDirectLookupDialog = true },
                         enabled = !isBusy,
                         label = { Text("Direct Lookup") },
                         leadingIcon = { Icon(Icons.Default.TravelExplore, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         modifier = Modifier.testTag("direct_company_lookup_chip"),
-                    )
-                    AssistChip(
-                        onClick = onFindMissingEmails,
-                        enabled = !isBusy,
-                        label = { Text("Find Missing Emails") },
-                        leadingIcon = { Icon(Icons.Default.FindInPage, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        modifier = Modifier.testTag("find_missing_emails_chip"),
                     )
                     AssistChip(
                         onClick = onLoadLatestRun,
@@ -461,6 +535,19 @@ fun LeadsScreen(
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                // Live Multi-Stage Discovery Telemetry & Cancel/Resume Banner
+                if (isDiscoveryRunning || discoveryProgress.totalScraped > 0 || pendingResumeCount > 0) {
+                    item(key = "live_discovery_progress_banner") {
+                        LiveDiscoveryProgressCard(
+                            stats = discoveryProgress,
+                            isRunning = isDiscoveryRunning,
+                            pendingResumeCount = pendingResumeCount,
+                            onCancel = onCancelDiscovery,
+                            onResume = onResumeDiscovery,
+                        )
+                    }
+                }
+
                 // Section 0 Header: Auto-Send Mails Queue Controller
                 if (selectedSection == 0) {
                     item(key = "auto_send_queue_header") {
@@ -516,18 +603,29 @@ fun LeadsScreen(
                         key = { it.id.ifBlank { "${it.jobTitle}_${it.companyName}_${it.contactPhone}" } },
                         contentType = { "lead_card" },
                     ) { lead ->
+                        val isSelected = lead.id in selectedLeadIds
                         LeadCard(
                             lead = lead,
                             sectionIndex = selectedSection,
+                            multiSelectMode = multiSelectMode,
+                            isSelected = isSelected,
+                            onToggleSelect = {
+                                selectedLeadIds = if (isSelected) selectedLeadIds - lead.id else selectedLeadIds + lead.id
+                            },
                             onInspect = { inspectingLead = lead },
                             onSendNow = { sendingLead = lead },
                             onOpenCoverLetter = { onOpenCoverLetterStudio(lead) },
                             onSkip = { onSkipLead(lead.id) },
                             onDialPhone = { phone -> dialPhoneNumber(phone) },
-                            onCopyText = { label, value -> copyToClipboard(label, value) },
+                            onCopyText = { label, value ->
+                                copyToClipboard(label, value)
+                                onNotifyMessage(true, "Copied $label")
+                            },
                             onOpenExternalUrl = { url -> openSafeUrl(url) },
                             onToggleManualApplied = { onToggleManualApplied(lead) },
                             onSaveInlineCompany = { comp -> onUpdateCompanyName(lead.id, comp) },
+                            onRetryDiscovery = { onRetrySingleLead(lead) },
+                            onViewEmailSource = { emailSourceLead = lead },
                         )
                     }
                 }
@@ -583,6 +681,12 @@ fun LeadsScreen(
                     inspectingLead = null
                     sendingLead = liveLead
                 },
+                onViewSource = { emailSourceLead = liveLead },
+                onEditContact = { editingContactLead = liveLead },
+                onRetryDiscovery = {
+                    inspectingLead = null
+                    onRetrySingleLead(liveLead)
+                },
             )
         }
     }
@@ -604,6 +708,54 @@ fun LeadsScreen(
                     if (ok) sendingLead = null
                 }
             }
+        )
+    }
+
+    // Phase 8: Find Missing Emails Dialog
+    if (showFindMissingDialog) {
+        FindMissingEmailsDialog(
+            currentMode = campaignForm.discoveryMode,
+            missingCount = missingEmailCount,
+            failedCount = failedDiscoveryCount,
+            selectedCount = selectedLeadIds.size,
+            pendingResumeCount = pendingResumeCount,
+            onDismiss = { showFindMissingDialog = false },
+            onSelectMode = onUpdateDiscoveryMode,
+            onRunMissing = { retryFailed, refreshExpired, onlySelected ->
+                val targetIds = if (onlySelected) selectedLeadIds else null
+                onFindMissingEmails(retryFailed, refreshExpired, targetIds)
+                if (onlySelected) {
+                    multiSelectMode = false
+                    selectedLeadIds = emptySet()
+                }
+            },
+            onReprocessDataset = onReprocessDataset,
+            onResume = onResumeDiscovery,
+        )
+    }
+
+    // Phase 9: View Email Source Details Dialog
+    emailSourceLead?.let { srcLead ->
+        EmailSourceInfoDialog(
+            lead = srcLead,
+            onDismiss = { emailSourceLead = null },
+            onOpenUrl = ::openSafeUrl,
+            onCopy = { label, value ->
+                copyToClipboard(label, value)
+                onNotifyMessage(true, "Copied $label")
+            },
+            onRetryDiscovery = { onRetrySingleLead(srcLead) },
+        )
+    }
+
+    // Manual Contact Editor (Protected from automated overwrites)
+    editingContactLead?.let { editLead ->
+        EditManualContactDialog(
+            lead = editLead,
+            onDismiss = { editingContactLead = null },
+            onSave = { email, company, website ->
+                onUpdateManualContact(editLead.id, email, company, website)
+            },
         )
     }
 }
@@ -839,6 +991,9 @@ private fun DirectBoardLinkRow(
 private fun LeadCard(
     lead: JobLead,
     sectionIndex: Int,
+    multiSelectMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
     onInspect: () -> Unit,
     onSendNow: () -> Unit,
     onOpenCoverLetter: () -> Unit,
@@ -848,6 +1003,8 @@ private fun LeadCard(
     onOpenExternalUrl: (String) -> Unit,
     onToggleManualApplied: () -> Unit,
     onSaveInlineCompany: (String) -> Unit,
+    onRetryDiscovery: () -> Unit = {},
+    onViewEmailSource: () -> Unit = {},
 ) {
     val tokens = LocalDesignTokens.current
     var editingCompany by remember(lead.id) { mutableStateOf(false) }
@@ -988,13 +1145,110 @@ private fun LeadCard(
                 }
             }
 
-            // Contact Email / Phone / External Link Highlights
+            // Validation status + Confidence score badge
+            if (lead.contactEmail.isNotBlank() || lead.discoveryFailed) {
+                val valStatus = lead.validationStatusEnum
+                val valColor = when (valStatus) {
+                    EmailValidationStatus.VERIFIED_BY_PROVIDER -> SemanticSuccess
+                    EmailValidationStatus.PUBLICLY_LISTED, EmailValidationStatus.DOMAIN_VALID -> SemanticInfo
+                    EmailValidationStatus.INVALID -> SemanticDanger
+                    else -> if (lead.discoveryFailed) SemanticDanger else SemanticWarning
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    BadgePill(
+                        text = if (lead.discoveryFailed && lead.contactEmail.isBlank()) "Discovery Failed" else valStatus.label,
+                        containerColor = valColor.copy(alpha = 0.13f),
+                        contentColor = valColor,
+                    )
+                    if (lead.emailConfidenceScore > 0) {
+                        BadgePill(
+                            text = "Score ${lead.emailConfidenceScore}",
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (lead.manualContactEdited) {
+                        BadgePill(
+                            text = "Locked",
+                            containerColor = SemanticWarning.copy(alpha = 0.15f),
+                            contentColor = SemanticWarning,
+                        )
+                    }
+                }
+            }
+
+            // Contact Email / Phone / External Link Highlights + Last Checked Date
             if (lead.contactEmail.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = lead.contactEmail,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { onCopyText("Email", lead.contactEmail) }) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy email", modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(onClick = onViewEmailSource) {
+                            Icon(Icons.Default.FindInPage, contentDescription = "View email source", modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+            }
+            if (lead.companyWebsite.isNotBlank() || lead.lastEmailCheckedAtMs > 0L) {
+                val checked = remember(lead.lastEmailCheckedAtMs) { formatCheckedDate(lead.lastEmailCheckedAtMs) }
                 Text(
-                    text = lead.contactEmail,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
+                    text = buildString {
+                        if (lead.companyWebsite.isNotBlank()) append(lead.companyWebsite.removePrefix("https://").removePrefix("http://"))
+                        if (lead.companyWebsite.isNotBlank() && checked.isNotBlank()) append(" · ")
+                        if (checked.isNotBlank()) append("Checked $checked")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (multiSelectMode) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = isSelected, onCheckedChange = { onToggleSelect() })
+                    Text(
+                        text = if (isSelected) "Selected for batch discovery" else "Select for discovery",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (lead.contactEmail.isBlank() && sectionIndex != 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onRetryDiscovery,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("find_email_button_${lead.id}"),
+                    ) {
+                        Icon(Icons.Default.FindInPage, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (lead.discoveryFailed) "Retry Discovery" else "Find Email", maxLines = 1)
+                    }
+                    if (lead.careerUrl.isNotBlank()) {
+                        TextButton(onClick = { onOpenExternalUrl(lead.careerUrl) }) {
+                            Text("Open Careers", maxLines = 1)
+                        }
+                    }
+                }
             }
             if (lead.contactPhone.isNotBlank()) {
                 Row(
@@ -1251,6 +1505,9 @@ private fun LeadDetailSheetContent(
     onMoveStage: (KanbanStage) -> Unit,
     onOpenCoverLetter: () -> Unit,
     onPrepareSend: () -> Unit,
+    onViewSource: () -> Unit = {},
+    onEditContact: () -> Unit = {},
+    onRetryDiscovery: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -1310,9 +1567,25 @@ private fun LeadDetailSheetContent(
         }
         if (lead.contactEmail.isNotBlank()) {
             Text(
-                text = "Email: ${lead.contactName.ifBlank { "HR / Recruiter" }} <${lead.contactEmail}> (${lead.emailSourceEnum.label})",
+                text = "Email: ${lead.contactName.ifBlank { "HR / Recruiter" }} <${lead.contactEmail}> (${lead.emailSourceEnum.label} · ${lead.validationStatusEnum.label}" +
+                    (if (lead.emailConfidenceScore > 0) " · Score ${lead.emailConfidenceScore}" else "") + ")",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        if (lead.companyWebsite.isNotBlank()) {
+            Text(
+                text = "Website: ${lead.companyWebsite}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        if (lead.lastEmailCheckedAtMs > 0L) {
+            Text(
+                text = "Last checked: ${formatCheckedDate(lead.lastEmailCheckedAtMs)}" +
+                    if (lead.discoveryFailureReason.isNotBlank()) " · ${lead.discoveryFailureReason}" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         if (lead.contactPhone.isNotBlank()) {
@@ -1348,11 +1621,25 @@ private fun LeadDetailSheetContent(
                 Spacer(Modifier.width(5.dp))
                 Text("AI Cover Letter", maxLines = 1)
             }
+            OutlinedButton(onClick = onViewSource) {
+                Text("View Source", maxLines = 1)
+            }
+            OutlinedButton(onClick = onEditContact) {
+                Text("Edit Contact", maxLines = 1)
+            }
+            OutlinedButton(onClick = onRetryDiscovery) {
+                Text(if (lead.discoveryFailed) "Retry Discovery" else "Find Email", maxLines = 1)
+            }
+            if (lead.careerUrl.isNotBlank()) {
+                OutlinedButton(onClick = { onOpenUrl(lead.careerUrl) }) {
+                    Text("Careers Page", maxLines = 1)
+                }
+            }
             if (lead.bestExternalLink.isNotBlank()) {
                 OutlinedButton(
                     onClick = { onOpenUrl(lead.bestExternalLink) },
                 ) {
-                    Text("Open Link", maxLines = 1)
+                    Text("Apply on Website", maxLines = 1)
                 }
             }
             if (lead.contactPhone.isNotBlank()) {
@@ -1366,7 +1653,7 @@ private fun LeadDetailSheetContent(
                 Button(
                     onClick = onPrepareSend,
                 ) {
-                    Text("Draft & Send", maxLines = 1)
+                    Text("Compose Email", maxLines = 1)
                 }
             }
         }

@@ -396,14 +396,18 @@ class ApifyService {
                 val urls = mutableListOf<String>()
 
                 items.forEach { page ->
-                    val organic = page.optJSONArray("organicResults")
+                    val organic = page.optJSONArray("organicResults") ?: page.optJSONArray("results")
                     if (organic != null) {
                         val limit = minOf(organic.length(), 5)
                         for (i in 0 until limit) {
                             val res = organic.optJSONObject(i) ?: continue
-                            snippetBuilder.append(res.optString("title")).append(' ')
-                            snippetBuilder.append(res.optString("description")).append(' ')
-                            val url = res.optString("url")
+                            val title = res.safeOptString("title")
+                            val desc = res.safeOptString("description").ifBlank { res.safeOptString("snippet") }
+                            val email = res.safeOptString("email")
+                            val url = res.safeOptString("url").ifBlank { res.safeOptString("link") }
+                            snippetBuilder.append(title).append(' ')
+                            snippetBuilder.append(desc).append(' ')
+                            if (email.isNotBlank()) snippetBuilder.append(email).append(' ')
                             if (url.isNotBlank()) {
                                 urls.add(url)
                                 snippetBuilder.append(url).append('\n')
@@ -411,11 +415,16 @@ class ApifyService {
                         }
                     } else {
                         // Flat item schema fallback
-                        snippetBuilder.append(page.optString("title")).append(' ')
-                        snippetBuilder.append(page.optString("description")).append(' ')
-                        snippetBuilder.append(page.optString("snippet")).append(' ')
-                        val url = page.optString("url").ifBlank { page.optString("link") }
-                        if (url.isNotBlank()) urls.add(url)
+                        snippetBuilder.append(page.safeOptString("title")).append(' ')
+                        snippetBuilder.append(page.safeOptString("description")).append(' ')
+                        snippetBuilder.append(page.safeOptString("snippet")).append(' ')
+                        val email = page.safeOptString("email")
+                        if (email.isNotBlank()) snippetBuilder.append(email).append(' ')
+                        val url = page.safeOptString("url").ifBlank { page.safeOptString("link") }
+                        if (url.isNotBlank()) {
+                            urls.add(url)
+                            snippetBuilder.append(url).append('\n')
+                        }
                     }
                 }
                 return@withContext Result.success(
@@ -586,10 +595,20 @@ class ApifyService {
 
         return when (form.source) {
             JobSourcePlatform.LINKEDIN_POSTS -> {
-                val query = if (!aiRewrittenQuery.isNullOrBlank()) {
-                    aiRewrittenQuery.trim()
-                } else {
-                    ApifyNormalizer.buildApifyPostSearchQuery(titles, location)
+                val query = when {
+                    !aiRewrittenQuery.isNullOrBlank() -> aiRewrittenQuery.trim()
+                    form.discoveryMode == com.example.engine.EmailDiscoveryMode.DEEP -> {
+                        val targeted = ApifyNormalizer.buildTargetedLinkedInPostQueries(
+                            jobTitles = titles,
+                            location = location,
+                            experience = form.experienceLevel,
+                            includeRemoteFreelanceIntern = true,
+                            maxQueries = 6,
+                        )
+                        // Rotate targeted hiring queries cleanly across pagination pages so repeat scrapes hit fresh hiring posts
+                        targeted[(effectivePage - 1).coerceAtLeast(0) % targeted.size]
+                    }
+                    else -> ApifyNormalizer.buildApifyPostSearchQuery(titles, location)
                 }
                 JSONObject().apply {
                     put("keyword", query)
@@ -705,6 +724,12 @@ class ApifyService {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun JSONObject.safeOptString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        val value = optString(key, "").trim()
+        return if (value.equals("null", ignoreCase = true) || value.equals("undefined", ignoreCase = true)) "" else value
     }
 
     private fun friendlyHttpError(code: Int, body: String, fallback: String): String {

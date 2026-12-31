@@ -21,9 +21,14 @@ enum class JobSourcePlatform(val label: String, val badgeLabel: String) {
 }
 
 enum class EmailDiscoverySource(val label: String) {
-    TEXT("via Text"),
+    TEXT("via Job Post"),
+    EXTERNAL_JOB_PAGE("via Job Page"),
+    CAREERS_PAGE("via Careers Page"),
+    WEBSITE("via Website"),
     CACHE("via Cache"),
-    GOOGLE("via Google"),
+    GOOGLE("via Search"),
+    HUNTER("via Hunter.io"),
+    MANUAL("Manual"),
     NONE("No Email");
 
     companion object {
@@ -170,6 +175,7 @@ data class WorkspacePreferences(
     val confirmBeforeSend: Boolean = true,
     val includeSocialLinks: Boolean = true,
     val strictRelevanceFilter: Boolean = true,
+    val defaultDiscoveryMode: String = "BALANCED",
     val linkedinPostsActorId: String = "apimaestro~linkedin-posts-search-scraper-no-cookies",
     val linkedinJobsActorId: String = "curious_coder~linkedin-jobs-scraper",
     val naukriJobsActorId: String = "easyapi~naukri-jobs-scraper",
@@ -235,6 +241,15 @@ data class JobLead(
     val apifyRunId: String = "",
     val stageNotes: String = "",
     val stageHistory: List<String> = emptyList(),
+    // Phase 5–9 email discovery metadata (backward-compatible defaults for existing Firestore docs)
+    val companyWebsite: String = "",
+    val emailValidationStatus: String = "",
+    val emailConfidenceScore: Int = 0,
+    val emailSourceUrl: String = "",
+    val lastEmailCheckedAtMs: Long = 0L,
+    val discoveryFailed: Boolean = false,
+    val discoveryFailureReason: String = "",
+    val manualContactEdited: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
@@ -242,8 +257,14 @@ data class JobLead(
     val emailSourceEnum: EmailDiscoverySource get() = EmailDiscoverySource.fromRaw(emailSource)
     val statusEnum: LeadStatus get() = LeadStatus.fromRaw(status)
     val kanbanStage: KanbanStage get() = KanbanStage.fromLeadStatus(statusEnum)
+    val validationStatusEnum: com.example.engine.EmailValidationStatus
+        get() = when {
+            emailValidationStatus.isNotBlank() -> com.example.engine.EmailValidationStatus.fromRaw(emailValidationStatus)
+            contactEmail.isNotBlank() -> com.example.engine.EmailValidationStatus.PUBLICLY_LISTED
+            else -> com.example.engine.EmailValidationStatus.NO_EMAIL_FOUND
+        }
     val bestExternalLink: String
-        get() = applicationLink.ifBlank { careerUrl.ifBlank { jobUrl } }
+        get() = applicationLink.ifBlank { careerUrl.ifBlank { jobUrl.ifBlank { companyWebsite } } }
 }
 
 @Keep
@@ -257,6 +278,16 @@ data class CompanyContactCache(
     val careerUrl: String = "",
     val emailSource: String = EmailDiscoverySource.NONE.name,
     val emailedCount: Long = 0L,
+    // Phase 7 cache TTL, negative caching & validation fields
+    val companyDomain: String = "",
+    val emailSourceUrl: String = "",
+    val confidenceScore: Int = 0,
+    val validationStatus: String = "",
+    val searchFailed: Boolean = false,
+    val failureReason: String = "",
+    val lastCheckedAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L,
+    val failedAttempts: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 )
@@ -803,6 +834,7 @@ data class CampaignFormState(
     val maxGoogleLookups: Int = 10,
     val maxEmailsCap: Int = 15,
     val autoSendEnabled: Boolean = false,
+    val discoveryMode: com.example.engine.EmailDiscoveryMode = com.example.engine.EmailDiscoveryMode.BALANCED,
 )
 
 data class OutreachQueueState(
@@ -823,7 +855,29 @@ data class CreditUsageSummary(
     val careerPagesFound: Int = 0,
     val sourceLabel: String = "",
     val note: String = "",
-)
+    // Phase 10 detailed live discovery breakdown
+    val relevantJobs: Int = 0,
+    val websiteEmailsFound: Int = 0,
+    val searchEngineEmailsFound: Int = 0,
+    val cachedContactsReused: Int = 0,
+    val uniqueCompaniesSearched: Int = 0,
+    val applicationLinksFound: Int = 0,
+    val failedSearches: Int = 0,
+    val discoveryModeLabel: String = "",
+) {
+    val totalEmailsDiscovered: Int
+        get() = emailsFoundFree + websiteEmailsFound + searchEngineEmailsFound + cachedContactsReused
+
+    val remainingBudget: Int
+        get() = (googleLookupCap - googleLookupsUsed).coerceAtLeast(0)
+
+    val successRatePercent: Int
+        get() = if (relevantJobs <= 0) {
+            if (jobsScraped <= 0) 0 else ((totalEmailsDiscovered * 100.0) / jobsScraped).toInt().coerceIn(0, 100)
+        } else {
+            ((totalEmailsDiscovered * 100.0) / relevantJobs).toInt().coerceIn(0, 100)
+        }
+}
 
 // --- AI COVER LETTER GENERATOR MODELS ---
 

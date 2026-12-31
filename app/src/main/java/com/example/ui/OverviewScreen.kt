@@ -925,6 +925,37 @@ private fun CampaignLauncherCard(
                 )
             }
 
+            // Email Discovery Mode (Economy / Balanced / Deep)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Discovery",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    com.example.engine.EmailDiscoveryMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = form.discoveryMode == mode,
+                            onClick = { onUpdateForm { it.copy(discoveryMode = mode) } },
+                            shape = tokens.chipShape,
+                            label = { Text(mode.shortLabel) },
+                            modifier = Modifier.testTag("discovery_mode_${mode.name.lowercase()}"),
+                        )
+                    }
+                }
+                Text(
+                    text = form.discoveryMode.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             // Live Auto-Continue status banner when this exact Location + Search + Sort was scraped earlier
             AnimatedVisibility(visible = hasContinuation && activeCampaignCursor != null) {
                 activeCampaignCursor?.let { cursor ->

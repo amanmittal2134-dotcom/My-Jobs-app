@@ -87,23 +87,28 @@ class ScrapeCursorStore(context: Context) {
          * Computes a stable deduplication fingerprint for a raw Apify JSON item or saved [JobLead].
          */
         fun extractItemFingerprint(item: JSONObject): String {
+            fun safeStr(key: String): String {
+                if (!item.has(key) || item.isNull(key)) return ""
+                val v = item.optString(key, "").trim()
+                return if (v.equals("null", ignoreCase = true) || v.equals("undefined", ignoreCase = true)) "" else v
+            }
             val urlOrId = listOf(
-                item.optString("post_url"),
-                item.optString("postUrl"),
-                item.optString("jobUrl"),
-                item.optString("url"),
-                item.optString("linkedinUrl"),
-                item.optString("shareUrl"),
-                item.optString("applyUrl"),
-                item.optString("urn"),
-                item.optString("activityUrn"),
-                item.optString("id"),
+                safeStr("post_url"),
+                safeStr("postUrl"),
+                safeStr("jobUrl"),
+                safeStr("url"),
+                safeStr("linkedinUrl"),
+                safeStr("shareUrl"),
+                safeStr("applyUrl"),
+                safeStr("urn"),
+                safeStr("activityUrn"),
+                safeStr("id"),
             ).firstOrNull { it.isNotBlank() }?.let { normalizeUrlOrId(it) }.orEmpty()
             if (urlOrId.isNotBlank()) return urlOrId
 
-            val title = item.optString("title").ifBlank { item.optString("jobTitle") }.ifBlank { item.optString("positionName") }
-            val company = item.optString("companyName").ifBlank { item.optString("company") }
-            val body = item.optString("text").ifBlank { item.optString("description") }
+            val title = safeStr("title").ifBlank { safeStr("jobTitle") }.ifBlank { safeStr("positionName") }
+            val company = safeStr("companyName").ifBlank { safeStr("company") }
+            val body = safeStr("text").ifBlank { safeStr("description") }.ifBlank { safeStr("commentary") }
             return buildTextFingerprint(title, company, body)
         }
 

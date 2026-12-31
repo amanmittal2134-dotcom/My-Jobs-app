@@ -366,7 +366,7 @@ fun SettingsApiKeysHub(
         // 3. SEARCH, ENRICHMENT & WEBHOOK API KEYS
         SettingsSectionCard(title = "Search, Enrichment & Webhook API Keys", icon = Icons.Default.Search) {
             Text(
-                text = "Optional keys that make HR email discovery even faster and save Apify credits. RelayDesk automatically prioritizes Serper.dev → Google CSE → Apify Google Search.",
+                text = "Optional keys that accelerate recruitment email discovery and save Apify credits. RelayDesk runs local extraction & cache → external job & official careers pages (robots.txt aware) → Serper.dev / Google CSE / Apify Google → optional Hunter.io domain search & verification.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

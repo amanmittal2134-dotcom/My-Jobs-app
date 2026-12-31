@@ -1271,4 +1271,85 @@ class ExampleUnitTest {
     assertEquals(40, afterRun2.nextOffset)
     assertEquals(40, afterRun2.seenKeys.size)
   }
+
+  @Test
+  fun emailExtractionRecoversObfuscatedMailtoEntitiesAndRejectsFalsePositives() {
+    val norm = com.example.engine.ApifyNormalizer
+
+    assertEquals("careers@razorpay.com", norm.extractBestEmail("Send CV to careers [at] razorpay [dot] com today"))
+    assertEquals("hr@cred.club", norm.extractBestEmail("Mail hr(at)cred(dot)club with portfolio"))
+    assertEquals("talent@swiggy.co.in", norm.extractBestEmail("Reach out to talent at swiggy dot co dot in"))
+    assertEquals("jobs@acme.io", norm.extractBestEmail("Click mailto:jobs%40acme%2Eio?subject=Designer"))
+    assertEquals("hiring@meesho.com", norm.extractBestEmail("Email hiring&#64;meesho&#46;com"))
+    assertEquals("people@zeta.tech", norm.extractBestEmail("Ping people @ zeta.tech for details"))
+    assertEquals("hr@acme.com", norm.extractBestEmail("Contact john@acme.com or hr@acme.com"))
+
+    // Must NOT synthesize fake emails from plain English "apply at acme.com"
+    assertEquals("", norm.extractBestEmail("Apply at acme.com/careers today"))
+    // Must ignore placeholder/noreply addresses and images
+    assertEquals("", norm.extractBestEmail("null noreply@acme.com logo@2x.png"))
+
+    // Post-text company fallback for missing structured companyName
+    assertEquals("Razorpay", norm.extractCompanyFromPostText("Razorpay is actively hiring a UI/UX Designer in Bengaluru!"))
+    assertEquals("Swiggy", norm.extractCompanyFromPostText("Urgent opening at Swiggy for Product Designer."))
+    assertEquals("", norm.extractCompanyFromPostText("We are hiring a UI/UX Designer in India!"))
+  }
+
+  @Test
+  fun zohoFolderMatchingStatusChecksAndImapParsingWorkCleanly() {
+    // 1. Zoho JSON status.code error detection
+    assertTrue(ZohoMailService.isZohoStatusCodeError(400))
+    assertTrue(ZohoMailService.isZohoStatusCodeError(401))
+    assertTrue(ZohoMailService.isZohoStatusCodeError(500))
+    assertFalse(ZohoMailService.isZohoStatusCodeError(200))
+
+    // 2. Folder matching across name, type, and path variants
+    assertTrue(ZohoMailService.matchZohoFolder("Inbox", "Inbox", "/Inbox", sent = false))
+    assertTrue(ZohoMailService.matchZohoFolder("My Mail", "inbox", "/", sent = false))
+    assertTrue(ZohoMailService.matchZohoFolder("Sent Mail", "Sent", "/Sent", sent = true))
+    assertTrue(ZohoMailService.matchZohoFolder("Sent Items", "", "/Sent Items", sent = true))
+    assertFalse(ZohoMailService.matchZohoFolder("Inbox", "Inbox", "/Inbox", sent = true))
+
+    // 3. RFC 2047 MIME header decoding & RFC 2822 date parsing
+    val b64Subject = "=?UTF-8?B?SW50ZXJ2aWV3IEludml0ZQ==?="
+    assertEquals("Interview Invite", ZohoMailService.decodeMimeHeaderWord(b64Subject))
+    val qpSubject = "=?UTF-8?Q?Design_Role=3A_Next_Round?="
+    assertEquals("Design Role: Next Round", ZohoMailService.decodeMimeHeaderWord(qpSubject))
+    val dateMs = ZohoMailService.parseRfc2822DateMs("Mon, 15 Dec 2025 10:30:00 +0530")
+    assertTrue("Expected positive epoch millis, got $dateMs", dateMs > 1_700_000_000_000L)
+
+    // 4. IMAP FETCH block parsing with UID, FLAGS (\Seen absent = unread), folded headers & real Date
+    val fetchLines = listOf(
+      "* 12 FETCH (UID 5001 FLAGS (\\Flagged) BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {142}",
+      "From: Ananya Sharma",
+      " <ananya@razorpay.com>",
+      "To: aman@example.org",
+      "Subject: =?UTF-8?Q?Interview_Round_1?=",
+      "Date: Mon, 15 Dec 2025 10:30:00 +0530",
+      ")",
+      "* 13 FETCH (UID 5002 FLAGS (\\Seen) BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)] {90}",
+      "From: digest@medium.com",
+      "To: aman@example.org",
+      "Subject: Weekly digest",
+      "Date: Tue, 16 Dec 2025 08:00:00 +0000",
+      ")",
+      "A3 OK FETCH completed",
+    )
+    val parsed = ZohoMailService.parseImapFetchBlocks(
+      fetchLines = fetchLines,
+      folder = "INBOX",
+      sentFolder = false,
+      fallbackAccountEmail = "aman@example.org",
+    )
+    assertEquals(2, parsed.size)
+    assertEquals("INBOX_5001", parsed[0].messageId)
+    assertTrue(parsed[0].unread)
+    assertEquals("Ananya Sharma <ananya@razorpay.com>", parsed[0].fromAddress)
+    assertEquals("Interview Round 1", parsed[0].subject)
+    assertEquals(dateMs, parsed[0].receivedTimeMs)
+
+    assertEquals("INBOX_5002", parsed[1].messageId)
+    assertFalse(parsed[1].unread)
+    assertEquals("Weekly digest", parsed[1].subject)
+  }
 }

@@ -306,9 +306,16 @@ class ZohoMailService {
 
         try {
             val region = fresh.regionEnum
-            val folderId = resolveZohoFolderId(region, fresh.accessToken, fresh.zohoAccountId, sentFolder)
+            val folderResult = resolveZohoFolderId(region, fresh.accessToken, fresh.zohoAccountId, sentFolder)
+            val folderId = folderResult.getOrElse { folderErr ->
+                if (sentFolder) {
+                    return@withContext Result.failure(folderErr)
+                }
+                Log.w(TAG, "Folder lookup skipped for Inbox, querying default messages/view: ${folderErr.message}")
+                ""
+            }
             val url = buildString {
-                append("${region.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/messages/view?limit=30&start=1")
+                append("${region.mailApiBaseUrl}/accounts/${fresh.zohoAccountId}/messages/view?limit=50&start=1&status=all&includeto=true&sortBy=date&sortorder=false")
                 if (folderId.isNotBlank()) append("&folderId=$folderId")
             }
             val req = Request.Builder()
@@ -320,38 +327,66 @@ class ZohoMailService {
             client.newCall(req).execute().use { resp ->
                 val body = resp.body?.string().orEmpty()
                 val json = safeJson(body)
-                if (!resp.isSuccessful || json == null) {
+                val statusErr = extractZohoStatusError(json)
+                if (!resp.isSuccessful || json == null || statusErr != null) {
                     return@withContext Result.failure(
                         Exception(
                             friendlyZohoError(
-                                code = resp.code,
+                                code = statusErr?.first ?: resp.code,
                                 errorKey = extractZohoErrorKey(json),
-                                detail = extractZohoErrorDetail(json),
+                                detail = statusErr?.second?.ifBlank { extractZohoErrorDetail(json) } ?: extractZohoErrorDetail(json),
                                 redirectUri = fresh.redirectUri,
-                                fallback = "Failed to load Zoho messages.",
+                                fallback = if (sentFolder) "Failed to load Zoho Sent messages." else "Failed to load Zoho Inbox messages.",
                             )
                         )
                     )
                 }
-                val dataArr = json.optJSONArray("data") ?: return@withContext Result.success(emptyList())
+                val dataArr = json.optJSONArray("data")
+                if (dataArr == null) {
+                    val dataObj = json.optJSONObject("data")
+                    val errCode = dataObj?.safeOptString("errorCode").orEmpty()
+                    if (errCode.isNotBlank()) {
+                        return@withContext Result.failure(
+                            Exception(
+                                friendlyZohoError(
+                                    code = resp.code,
+                                    errorKey = errCode,
+                                    detail = dataObj?.safeOptString("moreInfo").orEmpty(),
+                                    redirectUri = fresh.redirectUri,
+                                    fallback = "Failed to load Zoho messages.",
+                                )
+                            )
+                        )
+                    }
+                    return@withContext Result.success(emptyList())
+                }
                 val messages = (0 until dataArr.length()).mapNotNull { idx ->
                     val m = dataArr.optJSONObject(idx) ?: return@mapNotNull null
+                    val msgId = m.safeOptString("messageId")
+                    if (msgId.isBlank()) return@mapNotNull null
+                    val rawFrom = m.safeOptString("fromAddress")
+                        .ifBlank { m.safeOptString("sender") }
+                    val rawTo = m.safeOptString("toAddress")
+                        .ifBlank { m.safeOptString("recipient") }
+                    val rawReceived = m.safeOptString("receivedTime").toLongOrNull()
+                        ?: m.safeOptString("sentDateInGMT").toLongOrNull()
+                        ?: m.optLong("receivedTime", 0L)
+                    val rawStatus = m.safeOptString("status")
+                    val rawAttach = m.safeOptString("hasAttachment")
                     MailMessage(
-                        messageId = m.optString("messageId"),
-                        folderId = m.optString("folderId", folderId),
+                        messageId = msgId,
+                        folderId = m.safeOptString("folderId").ifBlank { folderId },
                         folderType = if (sentFolder) "SENT" else "INBOX",
-                        fromAddress = EmailContentSanitizer.cleanAddressField(
-                            m.optString("fromAddress").ifBlank { m.optString("sender") }
-                        ),
-                        toAddress = EmailContentSanitizer.cleanAddressField(m.optString("toAddress")),
-                        ccAddress = EmailContentSanitizer.cleanAddressField(m.optString("ccAddress")),
+                        fromAddress = EmailContentSanitizer.cleanAddressField(rawFrom),
+                        toAddress = EmailContentSanitizer.cleanAddressField(rawTo),
+                        ccAddress = EmailContentSanitizer.cleanAddressField(m.safeOptString("ccAddress")),
                         subject = EmailContentSanitizer.decodeHtmlEntities(
-                            m.optString("subject")
+                            m.safeOptString("subject")
                         ).trim().ifBlank { "(No Subject)" },
-                        snippet = EmailContentSanitizer.cleanHtmlToReadableText(m.optString("summary")),
-                        receivedTimeMs = m.optString("receivedTime").toLongOrNull() ?: m.optLong("receivedTime", 0L),
-                        unread = m.optString("status") == "0",
-                        hasAttachment = m.optString("hasAttachment") == "1",
+                        snippet = EmailContentSanitizer.cleanHtmlToReadableText(m.safeOptString("summary")),
+                        receivedTimeMs = rawReceived,
+                        unread = rawStatus == "0" || m.optInt("status", -1) == 0,
+                        hasAttachment = rawAttach == "1" || rawAttach.equals("true", ignoreCase = true) || m.optInt("hasAttachment", 0) == 1,
                     )
                 }
                 Result.success(messages)
@@ -362,7 +397,7 @@ class ZohoMailService {
             Result.failure(Exception("Cannot reach Zoho Mail servers. Check your internet connection."))
         } catch (e: Exception) {
             Log.e(TAG, "fetchMessages failed", e)
-            Result.failure(Exception("Unable to fetch Zoho messages. Please try again."))
+            Result.failure(Exception("Unable to fetch Zoho messages: ${NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "please try again")}"))
         }
     }
 
@@ -753,26 +788,43 @@ class ZohoMailService {
         return client.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             val json = safeJson(raw)
-            if (!resp.isSuccessful || json == null) {
+            val statusErr = extractZohoStatusError(json)
+            if (!resp.isSuccessful || json == null || statusErr != null) {
                 return@use Result.failure(
                     Exception(
                         friendlyZohoError(
-                            code = resp.code,
+                            code = statusErr?.first ?: resp.code,
                             errorKey = extractZohoErrorKey(json),
-                            detail = extractZohoErrorDetail(json),
+                            detail = statusErr?.second?.ifBlank { extractZohoErrorDetail(json) } ?: extractZohoErrorDetail(json),
                             redirectUri = "",
                             fallback = "Zoho OAuth succeeded, but loading Zoho Mail account failed on .${region.code}. Confirm Zoho Mail is active on this region and ZohoMail.accounts.READ scope was approved.",
                         )
                     )
                 )
             }
-            val first = json.optJSONArray("data")?.optJSONObject(0)
-                ?: return@use Result.failure(
+            val dataArr = json.optJSONArray("data")
+            if (dataArr == null || dataArr.length() == 0) {
+                return@use Result.failure(
                     Exception("No Zoho Mail mailbox found on .${region.code}. Sign in to mail.zoho.${region.code} once to activate your mailbox.")
                 )
-            val accountId = first.optString("accountId").trim()
-            val email = first.optString("primaryEmailAddress").trim()
-                .ifBlank { first.optString("mailboxAddress").trim() }
+            }
+            var chosen: JSONObject? = null
+            for (i in 0 until dataArr.length()) {
+                val acc = dataArr.optJSONObject(i) ?: continue
+                if (acc.safeOptString("accountId").isNotBlank()) {
+                    if (chosen == null || acc.optBoolean("isDefaultAccount", false)) {
+                        chosen = acc
+                    }
+                    if (acc.optBoolean("isDefaultAccount", false)) break
+                }
+            }
+            val first = chosen ?: dataArr.optJSONObject(0)
+                ?: return@use Result.failure(
+                    Exception("No Zoho Mail mailbox found on .${region.code}.")
+                )
+            val accountId = first.safeOptString("accountId")
+            val email = first.safeOptString("primaryEmailAddress")
+                .ifBlank { first.safeOptString("mailboxAddress") }
             if (accountId.isBlank()) {
                 Result.failure(Exception("Zoho returned a mailbox without an accountId on .${region.code}."))
             } else {
@@ -781,7 +833,12 @@ class ZohoMailService {
         }
     }
 
-    private fun resolveZohoFolderId(region: ZohoRegion, accessToken: String, accountId: String, sent: Boolean): String {
+    private fun resolveZohoFolderId(
+        region: ZohoRegion,
+        accessToken: String,
+        accountId: String,
+        sent: Boolean,
+    ): Result<String> {
         return try {
             val req = Request.Builder()
                 .url("${region.mailApiBaseUrl}/accounts/$accountId/folders")
@@ -789,20 +846,38 @@ class ZohoMailService {
                 .get()
                 .build()
             client.newCall(req).execute().use { resp ->
-                val arr = safeJson(resp.body?.string().orEmpty())?.optJSONArray("data") ?: return ""
-                val targetName = if (sent) "sent" else "inbox"
+                val raw = resp.body?.string().orEmpty()
+                val json = safeJson(raw)
+                val statusErr = extractZohoStatusError(json)
+                if (!resp.isSuccessful || json == null || statusErr != null) {
+                    return@use Result.failure(
+                        Exception(
+                            friendlyZohoError(
+                                code = statusErr?.first ?: resp.code,
+                                errorKey = extractZohoErrorKey(json),
+                                detail = statusErr?.second?.ifBlank { extractZohoErrorDetail(json) } ?: extractZohoErrorDetail(json),
+                                redirectUri = "",
+                                fallback = "Could not list Zoho Mail folders (check ZohoMail.folders.READ scope).",
+                            )
+                        )
+                    )
+                }
+                val arr = json.optJSONArray("data")
+                    ?: return@use Result.failure(Exception("Zoho returned no mail folders for this account."))
                 for (i in 0 until arr.length()) {
                     val f = arr.optJSONObject(i) ?: continue
-                    val name = f.optString("folderName").lowercase()
-                    val type = f.optString("folderType").lowercase()
-                    if (name == targetName || type == targetName) {
-                        return f.optString("folderId")
+                    val name = f.safeOptString("folderName")
+                    val type = f.safeOptString("folderType")
+                    val path = f.safeOptString("path")
+                    if (matchZohoFolder(name, type, path, sent)) {
+                        val id = f.safeOptString("folderId")
+                        if (id.isNotBlank()) return@use Result.success(id)
                     }
                 }
-                ""
+                Result.failure(Exception("Could not find ${if (sent) "Sent" else "Inbox"} folder in Zoho Mail."))
             }
-        } catch (_: Exception) {
-            ""
+        } catch (e: Exception) {
+            Result.failure(Exception("Could not reach Zoho Mail folders: ${NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "network error")}"))
         }
     }
 
@@ -1029,8 +1104,26 @@ class ZohoMailService {
                     return Result.failure(Exception("Zoho IMAP login failed. Check email and App Password."))
                 }
 
-                val folder = if (sentFolder) "Sent" else "INBOX"
-                val selectRes = runTag("A2", "EXAMINE \"$folder\"")
+                val candidateFolders = if (sentFolder) listOf("Sent", "Sent Mail", "Sent Items") else listOf("INBOX")
+                var selectedFolder = ""
+                var selectRes: List<String> = emptyList()
+                for (candidate in candidateFolders) {
+                    val res = runTag("A2", "EXAMINE \"$candidate\"")
+                    if (res.lastOrNull()?.startsWith("A2 OK", ignoreCase = true) == true) {
+                        selectedFolder = candidate
+                        selectRes = res
+                        break
+                    }
+                    selectRes = res
+                }
+                if (selectedFolder.isBlank()) {
+                    runTag("A9", "LOGOUT")
+                    val reason = selectRes.lastOrNull().orEmpty().take(120)
+                    return Result.failure(
+                        Exception("Zoho IMAP could not open ${if (sentFolder) "Sent" else "INBOX"} folder${if (reason.isNotBlank()) " ($reason)" else ""}.")
+                    )
+                }
+
                 val existsLine = selectRes.firstOrNull { it.contains("EXISTS", ignoreCase = true) }
                 val totalCount = existsLine?.let { Regex("""\*\s+(\d+)\s+EXISTS""", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toIntOrNull() } ?: 0
                 if (totalCount == 0) {
@@ -1038,55 +1131,27 @@ class ZohoMailService {
                     return Result.success(emptyList())
                 }
 
-                val startSeq = (totalCount - 19).coerceAtLeast(1)
-                val fetchLines = runTag("A3", "FETCH $startSeq:$totalCount (BODY[HEADER.FIELDS (FROM TO SUBJECT DATE)])")
+                val startSeq = (totalCount - 29).coerceAtLeast(1)
+                val fetchLines = runTag("A3", "FETCH $startSeq:$totalCount (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])")
                 runTag("A9", "LOGOUT")
 
-                val messages = mutableListOf<MailMessage>()
-                var currentId = ""
-                var from = ""
-                var to = ""
-                var subject = ""
-
-                fun flushMsg() {
-                    if (currentId.isNotBlank()) {
-                        messages.add(
-                            MailMessage(
-                                messageId = "${folder}_$currentId",
-                                folderId = folder,
-                                folderType = if (sentFolder) "SENT" else "INBOX",
-                                fromAddress = EmailContentSanitizer.cleanAddressField(from).ifBlank { creds.accountEmail },
-                                toAddress = EmailContentSanitizer.cleanAddressField(to),
-                                subject = EmailContentSanitizer.decodeHtmlEntities(subject).trim().ifBlank { "(No Subject)" },
-                                snippet = "Synced via Zoho IMAP ($folder)",
-                                receivedTimeMs = System.currentTimeMillis(),
-                            )
-                        )
-                    }
+                if (fetchLines.lastOrNull()?.startsWith("A3 OK", ignoreCase = true) != true) {
+                    val reason = fetchLines.lastOrNull().orEmpty().take(120)
+                    return Result.failure(Exception("Zoho IMAP fetch failed${if (reason.isNotBlank()) " ($reason)" else ""}."))
                 }
 
-                for (line in fetchLines) {
-                    if (line.startsWith("* ") && line.contains("FETCH", ignoreCase = true)) {
-                        flushMsg()
-                        currentId = line.substringAfter("* ").substringBefore(" ").trim()
-                        from = ""
-                        to = ""
-                        subject = ""
-                    } else if (line.startsWith("From:", ignoreCase = true)) {
-                        from = line.substringAfter(':').trim()
-                    } else if (line.startsWith("To:", ignoreCase = true)) {
-                        to = line.substringAfter(':').trim()
-                    } else if (line.startsWith("Subject:", ignoreCase = true)) {
-                        subject = line.substringAfter(':').trim()
-                    }
-                }
-                flushMsg()
+                val messages = parseImapFetchBlocks(
+                    fetchLines = fetchLines,
+                    folder = selectedFolder,
+                    sentFolder = sentFolder,
+                    fallbackAccountEmail = creds.accountEmail,
+                )
                 Result.success(messages.reversed())
             }
         } catch (e: SocketTimeoutException) {
-            Result.failure(Exception("Zoho IMAP timed out while syncing mailbox."))
+            Result.failure(Exception("Zoho IMAP timed out while syncing mailbox ($host:$port)."))
         } catch (e: Exception) {
-            Result.failure(Exception("Unable to sync Zoho IMAP mailbox. Check credentials and IMAP setting."))
+            Result.failure(Exception("Unable to sync Zoho IMAP ($host:$port): ${NetworkSecurityValidator.redactSecrets(e.localizedMessage ?: "check credentials and IMAP setting.")}"))
         }
     }
 
@@ -1101,28 +1166,40 @@ class ZohoMailService {
         return try { JSONObject(t) } catch (_: Exception) { null }
     }
 
+    private fun JSONObject.safeOptString(key: String): String {
+        if (!has(key) || isNull(key)) return ""
+        val value = optString(key, "").trim()
+        return if (value.equals("null", ignoreCase = true) || value.equals("undefined", ignoreCase = true)) "" else value
+    }
+
     private fun stripHtml(raw: String): String =
         EmailContentSanitizer.cleanHtmlToReadableText(raw)
 
+    private fun extractZohoStatusError(json: JSONObject?): Pair<Int, String>? {
+        val statusObj = json?.optJSONObject("status") ?: return null
+        val code = statusObj.optInt("code", 200)
+        if (!isZohoStatusCodeError(code)) return null
+        return code to statusObj.safeOptString("description")
+    }
+
     private fun extractZohoErrorKey(json: JSONObject?): String {
         if (json == null) return ""
-        val direct = json.optString("error").trim()
+        val direct = json.safeOptString("error")
         if (direct.isNotBlank()) return direct
         val dataObj = json.optJSONObject("data")
-        val dataCode = dataObj?.optString("errorCode")?.trim().orEmpty()
+        val dataCode = dataObj?.safeOptString("errorCode").orEmpty()
         if (dataCode.isNotBlank()) return dataCode
         return ""
     }
 
     private fun extractZohoErrorDetail(json: JSONObject?): String {
         if (json == null) return ""
-        val desc = json.optString("error_description").trim()
+        val desc = json.safeOptString("error_description")
         if (desc.isNotBlank()) return desc
         val dataObj = json.optJSONObject("data")
-        val moreInfo = dataObj?.optString("moreInfo")?.trim().orEmpty()
+        val moreInfo = dataObj?.safeOptString("moreInfo").orEmpty()
         if (moreInfo.isNotBlank()) return moreInfo
-        val statusDesc = json.optJSONObject("status")?.optString("description")?.trim().orEmpty()
-        return statusDesc
+        return json.optJSONObject("status")?.safeOptString("description").orEmpty()
     }
 
     private fun friendlyZohoError(
@@ -1281,6 +1358,188 @@ class ZohoMailService {
             URLDecoder.decode(raw, "UTF-8")
         } catch (_: Exception) {
             raw
+        }
+
+        fun isZohoStatusCodeError(code: Int): Boolean = code >= 400 || (code in 100..199)
+
+        fun matchZohoFolder(folderName: String, folderType: String, path: String, sent: Boolean): Boolean {
+            val n = folderName.trim().lowercase()
+            val t = folderType.trim().lowercase()
+            val p = path.trim().lowercase().trim('/')
+            return if (sent) {
+                t == "sent" || n == "sent" || n == "sent mail" || n == "sent items" || p == "sent" || p == "sent mail"
+            } else {
+                t == "inbox" || n == "inbox" || p == "inbox"
+            }
+        }
+
+        private val IMAP_UID_REGEX = Regex("""\bUID\s+(\d+)\b""", RegexOption.IGNORE_CASE)
+        private val IMAP_FLAGS_REGEX = Regex("""\bFLAGS\s*\(([^)]*)\)""", RegexOption.IGNORE_CASE)
+        private val MIME_WORD_REGEX = Regex("""=\?([^?]+)\?([BQ])\?([^?]*)\?=""", RegexOption.IGNORE_CASE)
+
+        fun isUnreadImapFlags(fetchHeaderLine: String): Boolean {
+            val flagsMatch = IMAP_FLAGS_REGEX.find(fetchHeaderLine) ?: return false
+            val flags = flagsMatch.groupValues[1].lowercase()
+            return "\\seen" !in flags
+        }
+
+        fun decodeMimeHeaderWord(raw: String): String {
+            if ("=?" !in raw) return raw
+            return MIME_WORD_REGEX.replace(raw) { m ->
+                val charsetName = m.groupValues[1].trim()
+                val encoding = m.groupValues[2].uppercase()
+                val data = m.groupValues[3]
+                runCatching {
+                    val charset = java.nio.charset.Charset.forName(charsetName)
+                    val bytes = when (encoding) {
+                        "B" -> decodeBase64Mime(data)
+                        "Q" -> decodeQuotedPrintableHeader(data)
+                        else -> return@runCatching m.value
+                    }
+                    String(bytes, charset)
+                }.getOrDefault(m.value)
+            }
+        }
+
+        private const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+        private fun decodeBase64Mime(input: String): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            var buffer = 0
+            var bits = 0
+            for (ch in input) {
+                if (ch == '=') break
+                val idx = BASE64_ALPHABET.indexOf(ch)
+                if (idx < 0) continue
+                buffer = (buffer shl 6) or idx
+                bits += 6
+                if (bits >= 8) {
+                    bits -= 8
+                    out.write((buffer shr bits) and 0xFF)
+                }
+            }
+            return out.toByteArray()
+        }
+
+        private fun decodeQuotedPrintableHeader(input: String): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            var i = 0
+            while (i < input.length) {
+                val c = input[i]
+                when {
+                    c == '_' -> {
+                        out.write(' '.code)
+                        i++
+                    }
+                    c == '=' && i + 2 < input.length -> {
+                        val hex = input.substring(i + 1, i + 3).toIntOrNull(16)
+                        if (hex != null) {
+                            out.write(hex)
+                            i += 3
+                        } else {
+                            out.write(c.code)
+                            i++
+                        }
+                    }
+                    else -> {
+                        out.write(c.code)
+                        i++
+                    }
+                }
+            }
+            return out.toByteArray()
+        }
+
+        fun parseRfc2822DateMs(rawDate: String): Long {
+            val cleaned = rawDate.trim()
+                .replace(Regex("""\s*\([^)]*\)\s*$"""), "")
+                .trim()
+            if (cleaned.isBlank()) return 0L
+            val patterns = listOf(
+                "EEE, d MMM yyyy HH:mm:ss Z",
+                "d MMM yyyy HH:mm:ss Z",
+                "EEE, d MMM yyyy HH:mm:ss z",
+                "d MMM yyyy HH:mm:ss z",
+                "EEE, d MMM yyyy HH:mm Z",
+            )
+            for (pattern in patterns) {
+                val parsed = runCatching {
+                    java.text.SimpleDateFormat(pattern, java.util.Locale.US).parse(cleaned)?.time
+                }.getOrNull()
+                if (parsed != null && parsed > 0L) return parsed
+            }
+            return 0L
+        }
+
+        fun parseImapFetchBlocks(
+            fetchLines: List<String>,
+            folder: String,
+            sentFolder: Boolean,
+            fallbackAccountEmail: String,
+        ): List<MailMessage> {
+            val messages = mutableListOf<MailMessage>()
+            var currentId = ""
+            var currentUid = ""
+            var currentUnread = false
+            val headers = mutableMapOf<String, String>()
+            var lastHeaderKey = ""
+
+            fun flushMsg() {
+                if (currentId.isBlank()) return
+                val idSuffix = currentUid.ifBlank { currentId }
+                val rawFrom = decodeMimeHeaderWord(headers["from"].orEmpty())
+                val rawTo = decodeMimeHeaderWord(headers["to"].orEmpty())
+                val rawSubject = decodeMimeHeaderWord(headers["subject"].orEmpty())
+                val parsedDate = parseRfc2822DateMs(headers["date"].orEmpty())
+                messages.add(
+                    MailMessage(
+                        messageId = "${folder}_$idSuffix",
+                        folderId = folder,
+                        folderType = if (sentFolder) "SENT" else "INBOX",
+                        fromAddress = EmailContentSanitizer.cleanAddressField(rawFrom).ifBlank { fallbackAccountEmail },
+                        toAddress = EmailContentSanitizer.cleanAddressField(rawTo),
+                        subject = EmailContentSanitizer.decodeHtmlEntities(rawSubject).trim().ifBlank { "(No Subject)" },
+                        snippet = "Synced via Zoho IMAP ($folder)",
+                        receivedTimeMs = if (parsedDate > 0L) parsedDate else System.currentTimeMillis(),
+                        unread = if (sentFolder) false else currentUnread,
+                    )
+                )
+            }
+
+            for (rawLine in fetchLines) {
+                val line = rawLine.trimEnd('\r', '\n')
+                if (line.startsWith("* ") && line.contains("FETCH", ignoreCase = true)) {
+                    flushMsg()
+                    currentId = line.substringAfter("* ").substringBefore(" ").trim()
+                    currentUid = IMAP_UID_REGEX.find(line)?.groupValues?.get(1).orEmpty()
+                    currentUnread = isUnreadImapFlags(line)
+                    headers.clear()
+                    lastHeaderKey = ""
+                } else if (line == ")" || line.startsWith("A3 ")) {
+                    flushMsg()
+                    currentId = ""
+                    lastHeaderKey = ""
+                } else if (currentId.isNotBlank()) {
+                    if ((line.startsWith(" ") || line.startsWith("\t")) && lastHeaderKey.isNotBlank()) {
+                        headers[lastHeaderKey] = (headers[lastHeaderKey].orEmpty() + " " + line.trim()).trim()
+                    } else {
+                        val colonIdx = line.indexOf(':')
+                        if (colonIdx > 0) {
+                            val key = line.substring(0, colonIdx).trim().lowercase()
+                            if (key in setOf("from", "to", "subject", "date")) {
+                                headers[key] = line.substring(colonIdx + 1).trim()
+                                lastHeaderKey = key
+                            } else {
+                                lastHeaderKey = ""
+                            }
+                        } else {
+                            lastHeaderKey = ""
+                        }
+                    }
+                }
+            }
+            flushMsg()
+            return messages
         }
     }
 }

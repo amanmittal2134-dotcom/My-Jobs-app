@@ -107,21 +107,83 @@ object ApifyNormalizer {
             .trim()
     }
 
+    private val OBFUSCATED_AT_REGEX = Regex(
+        """(?i)(?<=[a-z0-9._%+\-])\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\}|<\s*at\s*>)\s*(?=[a-z0-9.\-])"""
+    )
+    private val OBFUSCATED_DOT_REGEX = Regex(
+        """(?i)(?<=[a-z0-9\-])\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\}|<\s*dot\s*>)\s*(?=[a-z]{2,})"""
+    )
+    private val OBFUSCATED_WORD_AT_DOT_REGEX = Regex(
+        """(?i)\b([a-z0-9._%+\-]+)\s+at\s+([a-z0-9\-]+)\s+dot\s+([a-z]{2,}(?:\s+dot\s+[a-z]{2,})?)\b"""
+    )
+    private val SPACED_AT_REGEX = Regex(
+        """(?i)(?<=[a-z0-9._%+\-])\s*@\s*(?=[a-z0-9\-]+\.[a-z]{2,})"""
+    )
+
+    private val POST_COMPANY_PATTERNS = listOf(
+        Regex("""\b([A-Z][A-Za-z0-9&.\-]{1,28}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,20}){0,2})\s+(?i:is\s+(?:actively\s+|currently\s+)?hiring)\b"""),
+        Regex("""\b(?i:hiring|opening|role|opportunity|position)\s+(?i:at|with|for)\s+([A-Z][A-Za-z0-9&.\-]{1,28}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,20}){0,2})\b"""),
+        Regex("""\b(?i:join\s+(?:our\s+team\s+at\s+|the\s+team\s+at\s+)?)([A-Z][A-Za-z0-9&.\-]{1,28}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,20}){0,2})\b"""),
+    )
+
+    private val NON_COMPANY_TOKENS = setOf(
+        "we", "i", "our", "team", "india", "remote", "hiring", "urgent", "urgently",
+        "alert", "looking", "linkedin", "naukri", "indeed", "ui", "ux", "designer",
+        "developer", "engineer", "intern", "internship", "fresher", "senior", "junior",
+        "product", "android", "flutter", "react", "someone", "anyone", "you", "us",
+    )
+
     /**
-     * Extracts the best HR/careers/recruiter email from raw text (0 credits).
+     * Normalizes common recruiter email obfuscations (`[at]`, `(at)`, `[dot]`, `%40`, `&#64;`, spaced `@`)
+     * so regex extraction recovers direct emails from LinkedIn posts, comments, and HTML bodies.
+     */
+    fun normalizeForEmailExtraction(text: String): String {
+        if (text.isBlank()) return ""
+        var s = text
+            .replace("%40", "@", ignoreCase = true)
+            .replace("%2e", ".", ignoreCase = true)
+            .replace("&#64;", "@")
+            .replace("&#x40;", "@", ignoreCase = true)
+            .replace("&commat;", "@", ignoreCase = true)
+            .replace("&#46;", ".")
+            .replace("&#x2e;", ".", ignoreCase = true)
+            .replace("&period;", ".", ignoreCase = true)
+            .replace("mailto:", " ", ignoreCase = true)
+        s = OBFUSCATED_DOT_REGEX.replace(s, ".")
+        s = OBFUSCATED_AT_REGEX.replace(s, "@")
+        s = OBFUSCATED_WORD_AT_DOT_REGEX.replace(s) { m ->
+            val domainTail = m.groupValues[3].replace(Regex("""(?i)\s+dot\s+"""), ".")
+            "${m.groupValues[1]}@${m.groupValues[2]}.$domainTail"
+        }
+        s = SPACED_AT_REGEX.replace(s, "@")
+        return s
+    }
+
+    /**
+     * Extracts the best HR/careers/recruiter email from raw text (0 credits),
+     * including obfuscated LinkedIn-post formats and mailto links.
      */
     fun extractBestEmail(text: String): String {
         if (text.isBlank()) return ""
-        val candidates = EMAIL_REGEX.findAll(text)
-            .map { it.value.trim().trimEnd('.', ',', ';', ':', ')').lowercase() }
+        val normalized = normalizeForEmailExtraction(text)
+        val candidates = EMAIL_REGEX.findAll(normalized)
+            .map { it.value.trim().trimEnd('.', ',', ';', ':', ')', ']', '>', '"', '\'').lowercase() }
             .distinct()
             .filter { email ->
                 val domain = email.substringAfter('@', "")
-                domain.isNotBlank() &&
+                val local = email.substringBefore('@', "")
+                local.isNotBlank() &&
+                    domain.isNotBlank() &&
+                    '.' in domain &&
                     domain !in IGNORED_EMAIL_DOMAINS &&
                     !domain.endsWith(".png") &&
                     !domain.endsWith(".jpg") &&
+                    !domain.endsWith(".jpeg") &&
+                    !domain.endsWith(".webp") &&
+                    !domain.endsWith(".gif") &&
                     !domain.endsWith(".svg") &&
+                    !domain.endsWith(".js") &&
+                    !domain.endsWith(".css") &&
                     IGNORED_EMAIL_PREFIXES.none { email.startsWith(it) }
             }
             .toList()
@@ -130,6 +192,25 @@ object ApifyNormalizer {
         return candidates.firstOrNull { email ->
             HR_PREFIXES.any { email.startsWith(it) }
         } ?: candidates.first()
+    }
+
+    /**
+     * Best-effort company extraction from free-form LinkedIn hiring posts when structured company fields are blank,
+     * enabling Google snippet lookup fallback for missing recruiter emails.
+     */
+    fun extractCompanyFromPostText(text: String): String {
+        if (text.isBlank()) return ""
+        val snippet = text.take(600)
+        for (pattern in POST_COMPANY_PATTERNS) {
+            val raw = pattern.find(snippet)?.groupValues?.getOrNull(1)?.trim()
+                ?.trimEnd('.', ',', ';', ':', '!', '-')
+                ?: continue
+            val firstWord = raw.substringBefore(' ').lowercase()
+            if (raw.length in 2..38 && firstWord !in NON_COMPANY_TOKENS) {
+                return raw
+            }
+        }
+        return ""
     }
 
     /**
@@ -544,5 +625,69 @@ object ApifyNormalizer {
     fun buildCompanyGoogleQuery(companyName: String): String {
         val clean = companyName.trim().replace("\"", "")
         return "\"$clean\" (\"careers@\" OR \"hr@\" OR \"jobs@\" OR \"careers\")"
+    }
+
+    /**
+     * Phase 3: Generates high-intent LinkedIn post hiring queries dynamically from role, location, and experience,
+     * covering hiring announcements, remote/freelance/internship posts, and direct email/portfolio calls-to-action.
+     */
+    fun buildTargetedLinkedInPostQueries(
+        jobTitles: String,
+        location: String,
+        experience: String = "",
+        includeRemoteFreelanceIntern: Boolean = true,
+        maxQueries: Int = 5,
+    ): List<String> {
+        val roles = jobTitles.split(",", "|", ";")
+            .map { it.trim().replace("\"", "") }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .ifEmpty { listOf("UI/UX Designer") }
+        val primaryRole = roles.first()
+        val secondaryRole = roles.getOrNull(1) ?: primaryRole
+        val primaryLoc = primarySearchLocation(location).replace("\"", "").trim()
+        val locSuffix = if (primaryLoc.isNotBlank() && primaryLoc.lowercase() !in primaryRole.lowercase()) " $primaryLoc" else ""
+        val expClean = experience.trim().replace("\"", "")
+        val expSuffix = if (expClean.isNotBlank() && expClean.lowercase() != "any") " \"$expClean\"" else ""
+
+        val queries = linkedSetOf(
+            "\"$primaryRole\" \"send your resume\"$locSuffix",
+            "\"$primaryRole\" \"share your portfolio\"$locSuffix",
+            "\"$primaryRole\" \"apply at\"$locSuffix",
+            "\"$primaryRole\" \"send your CV\"$locSuffix",
+            "\"$primaryRole\" \"hiring\" \"@\"$locSuffix",
+            "\"$secondaryRole\" \"email your resume\"$locSuffix",
+            "\"$primaryRole\" \"immediate hiring\"$locSuffix",
+            "\"$primaryRole\" \"drop your portfolio\"$locSuffix",
+        )
+        if (expSuffix.isNotBlank()) {
+            queries.add("\"$primaryRole\" \"hiring\"$expSuffix$locSuffix")
+        }
+        if (includeRemoteFreelanceIntern) {
+            queries.add("\"$primaryRole\" (\"remote\" OR \"freelance\" OR \"internship\") \"send your resume\"")
+        }
+        return queries.take(maxQueries.coerceIn(1, 10))
+    }
+
+    /**
+     * Phase 4 Step 6: Targeted search engine queries for discovering public recruitment emails & careers pages.
+     * When [verifiedDomain] is known, prioritizes `site:companydomain.com` queries for precision.
+     */
+    fun buildCompanyEnrichmentQueries(
+        companyName: String,
+        verifiedDomain: String = "",
+        maxQueries: Int = 2,
+    ): List<String> {
+        val clean = companyName.trim().replace("\"", "")
+        if (clean.isBlank()) return emptyList()
+        val domain = verifiedDomain.trim().lowercase().removePrefix("www.")
+        val list = mutableListOf<String>()
+        if (domain.isNotBlank() && '.' in domain) {
+            list.add("site:$domain (\"careers\" OR \"jobs\" OR \"careers@\" OR \"hr@\")")
+            list.add("site:$domain (\"send your CV\" OR \"send your resume\" OR \"recruitment@\" OR \"apply via email\")")
+        }
+        list.add("\"$clean\" (\"careers@\" OR \"hr@\" OR \"recruitment@\" OR \"jobs@\" OR \"send your resume\")")
+        list.add("\"$clean\" (\"apply via email\" OR \"hiring@\" OR \"talent@\" OR \"send your CV\")")
+        return list.distinct().take(maxQueries.coerceIn(1, 4))
     }
 }

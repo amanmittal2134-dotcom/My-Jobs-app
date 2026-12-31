@@ -130,6 +130,7 @@ class RelayDeskRepository(
                 "confirmBeforeSend" to prefs.confirmBeforeSend,
                 "includeSocialLinks" to prefs.includeSocialLinks,
                 "strictRelevanceFilter" to prefs.strictRelevanceFilter,
+                "defaultDiscoveryMode" to com.example.engine.EmailDiscoveryMode.fromRaw(prefs.defaultDiscoveryMode).name,
                 "linkedinPostsActorId" to prefs.linkedinPostsActorId.take(200),
                 "linkedinJobsActorId" to prefs.linkedinJobsActorId.take(200),
                 "naukriJobsActorId" to prefs.naukriJobsActorId.take(200),
@@ -275,12 +276,21 @@ class RelayDeskRepository(
                 "normalizedCompany" to lead.normalizedCompany.take(200),
                 "location" to lead.location.take(200),
                 "experience" to lead.experience.take(100),
+                "salaryText" to lead.salaryText.take(120),
                 "jobUrl" to lead.jobUrl.take(1000),
                 "contactName" to lead.contactName.take(150),
                 "contactEmail" to lead.contactEmail.take(250),
                 "contactPhone" to lead.contactPhone.take(40),
                 "careerUrl" to lead.careerUrl.take(1000),
                 "applicationLink" to lead.applicationLink.take(1000),
+                "companyWebsite" to lead.companyWebsite.take(500),
+                "emailValidationStatus" to lead.emailValidationStatus.take(60),
+                "emailConfidenceScore" to lead.emailConfidenceScore.coerceIn(0, 100),
+                "emailSourceUrl" to lead.emailSourceUrl.take(1000),
+                "lastEmailCheckedAtMs" to lead.lastEmailCheckedAtMs.coerceAtLeast(0L),
+                "discoveryFailed" to lead.discoveryFailed,
+                "discoveryFailureReason" to lead.discoveryFailureReason.take(300),
+                "manualContactEdited" to lead.manualContactEdited,
                 "aiMatchScore" to lead.aiMatchScore.coerceIn(0, 100),
                 "detectedSkills" to lead.detectedSkills.take(25).map { it.take(60) },
                 "jobDescription" to lead.jobDescription.take(15_000),
@@ -378,6 +388,15 @@ class RelayDeskRepository(
         careerUrl: String,
         emailSource: EmailDiscoverySource,
         incrementEmailed: Boolean = false,
+        companyDomain: String = "",
+        emailSourceUrl: String = "",
+        confidenceScore: Int = 0,
+        validationStatus: String = "",
+        searchFailed: Boolean = false,
+        failureReason: String = "",
+        lastCheckedAtMs: Long = 0L,
+        expiresAtMs: Long = 0L,
+        failedAttempts: Long = 0L,
     ): Result<Unit> {
         val docId = sanitizeDocumentId(normalizedCompany)
         val uid = auth.currentUser?.uid
@@ -386,14 +405,30 @@ class RelayDeskRepository(
             val verifiedUid = requireUserId()
             val ref = userDoc(verifiedUid).collection("company_cache").document(docId)
             val existing = ref.get().await()
+            val nowMs = if (lastCheckedAtMs > 0L) lastCheckedAtMs else System.currentTimeMillis()
+            val foundUseful = contactEmail.isNotBlank() || careerUrl.isNotBlank()
+            val effectiveExpiry = if (expiresAtMs > 0L) {
+                expiresAtMs
+            } else {
+                com.example.engine.DiscoveryCachePolicy.computeExpiryMs(foundUseful, nowMs)
+            }
             if (existing.exists()) {
                 val updates = mutableMapOf<String, Any>(
                     "companyName" to companyName.ifBlank { normalizedCompany }.take(200),
                     "emailSource" to emailSource.name,
+                    "lastCheckedAtMs" to nowMs,
+                    "expiresAtMs" to effectiveExpiry,
+                    "searchFailed" to searchFailed,
+                    "failureReason" to failureReason.take(300),
+                    "failedAttempts" to failedAttempts.coerceAtLeast(0L),
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )
                 if (contactEmail.isNotBlank()) updates["contactEmail"] = contactEmail.take(250)
                 if (careerUrl.isNotBlank()) updates["careerUrl"] = careerUrl.take(1000)
+                if (companyDomain.isNotBlank()) updates["companyDomain"] = companyDomain.take(200)
+                if (emailSourceUrl.isNotBlank()) updates["emailSourceUrl"] = emailSourceUrl.take(1000)
+                if (confidenceScore > 0) updates["confidenceScore"] = confidenceScore.coerceIn(0, 100)
+                if (validationStatus.isNotBlank()) updates["validationStatus"] = validationStatus.take(60)
                 if (incrementEmailed) updates["emailedCount"] = FieldValue.increment(1L)
                 ref.update(updates).await()
             } else {
@@ -405,6 +440,15 @@ class RelayDeskRepository(
                     "careerUrl" to careerUrl.take(1000),
                     "emailSource" to emailSource.name,
                     "emailedCount" to if (incrementEmailed) 1L else 0L,
+                    "companyDomain" to companyDomain.take(200),
+                    "emailSourceUrl" to emailSourceUrl.take(1000),
+                    "confidenceScore" to confidenceScore.coerceIn(0, 100),
+                    "validationStatus" to validationStatus.take(60),
+                    "searchFailed" to searchFailed,
+                    "failureReason" to failureReason.take(300),
+                    "lastCheckedAtMs" to nowMs,
+                    "expiresAtMs" to effectiveExpiry,
+                    "failedAttempts" to failedAttempts.coerceAtLeast(0L),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp(),
                 )

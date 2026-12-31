@@ -239,6 +239,26 @@ class RelayDeskViewModel(
     private val _lastCreditSummary = MutableStateFlow<CreditUsageSummary?>(null)
     val lastCreditSummary: StateFlow<CreditUsageSummary?> = _lastCreditSummary.asStateFlow()
 
+    private val _discoveryProgress = MutableStateFlow(com.example.engine.DiscoveryProgressStats())
+    val discoveryProgress: StateFlow<com.example.engine.DiscoveryProgressStats> = _discoveryProgress.asStateFlow()
+
+    private val _isDiscoveryRunning = MutableStateFlow(false)
+    val isDiscoveryRunning: StateFlow<Boolean> = _isDiscoveryRunning.asStateFlow()
+
+    private val discoveryPrefs by lazy {
+        appContext.getSharedPreferences("relaydesk_discovery_checkpoints", Context.MODE_PRIVATE)
+    }
+    private val _pendingResumeLeadIds = MutableStateFlow<Set<String>>(
+        discoveryPrefs.getStringSet("pending_lead_ids", emptySet()).orEmpty().toSet()
+    )
+    val pendingResumeLeadIds: StateFlow<Set<String>> = _pendingResumeLeadIds.asStateFlow()
+    private var activeDiscoveryJob: Job? = null
+
+    private fun savePendingResumeIds(ids: Set<String>) {
+        _pendingResumeLeadIds.value = ids
+        discoveryPrefs.edit().putStringSet("pending_lead_ids", ids).apply()
+    }
+
     private val _queueState = MutableStateFlow(OutreachQueueState())
     val queueState: StateFlow<OutreachQueueState> = _queueState.asStateFlow()
 
@@ -777,8 +797,9 @@ class RelayDeskViewModel(
                 val leadsToEnrich = scoredLeads.filter { it.statusEnum != LeadStatus.FILTERED }
                 val aiRejectedLeads = scoredLeads.filter { it.statusEnum == LeadStatus.FILTERED }
 
-                _campaignProgressLabel.value = "Extracting emails, phones, forms & links (${leadsToEnrich.size} kept, $aiFilteredCount filtered)..."
+                _campaignProgressLabel.value = "Multi-stage email & link discovery (${leadsToEnrich.size} kept, $aiFilteredCount filtered, ${form.discoveryMode.shortLabel})..."
                 val latestBundle = secretStore.getBundle()
+                _isDiscoveryRunning.value = true
                 val enriched = contactDiscovery.enrichLeadsCreditEfficiently(
                     rawLeads = leadsToEnrich,
                     existingLeads = leads.value,
@@ -792,9 +813,12 @@ class RelayDeskViewModel(
                     applyRelevanceFilter = prefs.strictRelevanceFilter,
                     extraApiKeys = latestBundle.extraApiKeys,
                     strictDuplicateGuard = prefs.strictDuplicateGuard,
+                    discoveryMode = form.discoveryMode,
+                    onProgress = { _discoveryProgress.value = it },
                     onAccountOutOfCredits = { accId -> markApifyAccountOutOfCredits(accId) },
                     onActiveAccountSwitched = { accId -> setActiveApifyAccount(accId) },
                 )
+                _isDiscoveryRunning.value = false
 
                 val allFinalLeads = enriched.leads + aiRejectedLeads
                 _campaignProgressLabel.value = "Saving ${allFinalLeads.size} leads (emails, phones & links)..."
@@ -806,6 +830,15 @@ class RelayDeskViewModel(
                         contactEmail = c.contactEmail,
                         careerUrl = c.careerUrl,
                         emailSource = EmailDiscoverySource.fromRaw(c.emailSource),
+                        companyDomain = c.companyDomain,
+                        emailSourceUrl = c.emailSourceUrl,
+                        confidenceScore = c.confidenceScore,
+                        validationStatus = c.validationStatus,
+                        searchFailed = c.searchFailed,
+                        failureReason = c.failureReason,
+                        lastCheckedAtMs = c.lastCheckedAtMs,
+                        expiresAtMs = c.expiresAtMs,
+                        failedAttempts = c.failedAttempts,
                     )
                 }
 
@@ -853,14 +886,19 @@ class RelayDeskViewModel(
                 val readyCount = allFinalLeads.count { it.statusEnum == LeadStatus.READY }
                 val phoneCount = allFinalLeads.count { it.contactPhone.isNotBlank() }
                 val linkCount = allFinalLeads.count { it.bestExternalLink.isNotBlank() }
+                val extraHint = if (readyCount == 0 && enriched.creditSummary.note.isNotBlank()) {
+                    " — ${enriched.creditSummary.note}"
+                } else {
+                    ""
+                }
                 if (previousCursor?.hasProgress == true) {
                     val totalSeen = updatedCursor?.nextOffset ?: runResult.nextOffset
                     postSuccess(
-                        "Continued from Page ${previousCursor.nextPage}: +${summary.jobsScraped} new ${form.source.badgeLabel} ($totalSeen total) · $readyCount ready emails · $phoneCount phones"
+                        "Continued from Page ${previousCursor.nextPage}: +${summary.jobsScraped} new ${form.source.badgeLabel} ($totalSeen total) · $readyCount ready emails · $phoneCount phones$extraHint"
                     )
                 } else {
                     postSuccess(
-                        "Scraped ${summary.jobsScraped} ${form.source.badgeLabel} · $readyCount ready emails · $phoneCount phones · $linkCount links"
+                        "Scraped ${summary.jobsScraped} ${form.source.badgeLabel} · $readyCount ready emails · $phoneCount phones · $linkCount links$extraHint"
                     )
                 }
 
@@ -961,6 +999,8 @@ class RelayDeskViewModel(
                     applyRelevanceFilter = false,
                     extraApiKeys = latestBundle.extraApiKeys,
                     strictDuplicateGuard = preferences.value.strictDuplicateGuard,
+                    discoveryMode = _campaignForm.value.discoveryMode,
+                    onProgress = { _discoveryProgress.value = it },
                     onAccountOutOfCredits = { markApifyAccountOutOfCredits(it) },
                     onActiveAccountSwitched = { setActiveApifyAccount(it) },
                 )
@@ -972,12 +1012,21 @@ class RelayDeskViewModel(
                         contactEmail = c.contactEmail,
                         careerUrl = c.careerUrl,
                         emailSource = EmailDiscoverySource.fromRaw(c.emailSource),
+                        companyDomain = c.companyDomain,
+                        emailSourceUrl = c.emailSourceUrl,
+                        confidenceScore = c.confidenceScore,
+                        validationStatus = c.validationStatus,
+                        searchFailed = c.searchFailed,
+                        failureReason = c.failureReason,
+                        lastCheckedAtMs = c.lastCheckedAtMs,
+                        expiresAtMs = c.expiresAtMs,
+                        failedAttempts = c.failedAttempts,
                     )
                 }
                 _lastCreditSummary.value = enriched.creditSummary
                 val found = enriched.leads.count { it.contactEmail.isNotBlank() }
                 val careers = enriched.leads.count { it.contactEmail.isBlank() && it.careerUrl.isNotBlank() }
-                postSuccess("Direct Lookup done: $found emails, $careers career pages (${enriched.creditSummary.googleLookupsUsed} Google lookups).")
+                postSuccess("Direct Lookup done: $found emails, $careers career pages (${enriched.creditSummary.googleLookupsUsed} lookups).")
             } finally {
                 _isCampaignRunning.value = false
                 _campaignProgressLabel.value = ""
@@ -985,23 +1034,82 @@ class RelayDeskViewModel(
         }
     }
 
-    fun findMissingEmailsForExistingLeads() {
-        val missing = leads.value.filter {
-            it.contactEmail.isBlank() &&
-                it.companyName.isNotBlank() &&
-                it.statusEnum in setOf(LeadStatus.NO_EMAIL, LeadStatus.CAREER_PAGE)
+    fun cancelEmailDiscovery() {
+        val job = activeDiscoveryJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            _isDiscoveryRunning.value = false
+            _isCampaignRunning.value = false
+            _campaignProgressLabel.value = ""
+            _discoveryProgress.update { it.copy(isRunning = false, isCancelled = true, currentStage = "Cancelled (resumable)") }
+            postInfo("Email discovery paused — tap Resume anytime to continue remaining leads.")
         }
-        if (missing.isEmpty()) {
-            postInfo("No leads with company names are missing emails. Add a company name inline on any lead first.")
+    }
+
+    fun resumeEmailDiscovery() {
+        val pending = _pendingResumeLeadIds.value
+        if (pending.isEmpty()) {
+            postInfo("No paused discovery batch to resume.")
             return
         }
-        viewModelScope.launch {
+        findMissingEmailsForExistingLeads(
+            retryFailed = true,
+            refreshExpired = false,
+            targetLeadIds = pending,
+        )
+    }
+
+    fun retrySingleLeadDiscovery(lead: JobLead) {
+        if (lead.id.isBlank()) return
+        findMissingEmailsForExistingLeads(
+            retryFailed = true,
+            refreshExpired = true,
+            targetLeadIds = setOf(lead.id),
+        )
+    }
+
+    fun findMissingEmailsForExistingLeads(
+        retryFailed: Boolean = false,
+        refreshExpired: Boolean = false,
+        targetLeadIds: Set<String>? = null,
+    ) {
+        val nowMs = System.currentTimeMillis()
+        val cacheByNorm = companyCache.value.associateBy { it.normalizedCompany }
+        val candidates = leads.value.filter { lead ->
+            if (lead.manualContactEdited) return@filter false
+            if (targetLeadIds != null) return@filter lead.id in targetLeadIds
+            val missingEmail = lead.contactEmail.isBlank() &&
+                (lead.companyName.isNotBlank() || lead.bestExternalLink.isNotBlank()) &&
+                lead.statusEnum in setOf(LeadStatus.NO_EMAIL, LeadStatus.CAREER_PAGE)
+            val failedRetryable = retryFailed && lead.discoveryFailed && lead.contactEmail.isBlank()
+            val expiredRefreshable = refreshExpired && lead.contactEmail.isNotBlank() && run {
+                val cached = cacheByNorm[lead.normalizedCompany]
+                com.example.engine.DiscoveryCachePolicy.isExpired(
+                    expiresAtMs = cached?.expiresAtMs ?: 0L,
+                    lastCheckedAtMs = lead.lastEmailCheckedAtMs,
+                    foundUsefulContact = true,
+                    nowMs = nowMs,
+                )
+            }
+            missingEmail || failedRetryable || expiredRefreshable
+        }
+        if (candidates.isEmpty()) {
+            postInfo("No matching leads need email discovery right now.")
+            return
+        }
+
+        // Save pending checkpoint so interrupted runs can resume cleanly
+        val candidateIds = candidates.mapNotNull { it.id.takeIf { id -> id.isNotBlank() } }.toSet()
+        savePendingResumeIds(candidateIds)
+        activeDiscoveryJob?.cancel()
+        activeDiscoveryJob = viewModelScope.launch {
             _isCampaignRunning.value = true
-            _campaignProgressLabel.value = "Finding missing emails for ${missing.size} leads..."
+            _isDiscoveryRunning.value = true
+            _campaignProgressLabel.value = "Finding emails for ${candidates.size} leads (${_campaignForm.value.discoveryMode.shortLabel})..."
             try {
                 val latestBundle = secretStore.getBundle()
                 val enriched = contactDiscovery.enrichLeadsCreditEfficiently(
-                    rawLeads = missing,
+                    rawLeads = candidates,
                     existingLeads = leads.value,
                     existingCache = companyCache.value,
                     targetTitles = "",
@@ -1013,27 +1121,44 @@ class RelayDeskViewModel(
                     applyRelevanceFilter = false,
                     extraApiKeys = latestBundle.extraApiKeys,
                     strictDuplicateGuard = preferences.value.strictDuplicateGuard,
+                    discoveryMode = _campaignForm.value.discoveryMode,
+                    retryFailedCache = retryFailed,
+                    refreshExpiredCache = refreshExpired,
+                    onProgress = { _discoveryProgress.value = it },
                     onAccountOutOfCredits = { markApifyAccountOutOfCredits(it) },
                     onActiveAccountSwitched = { setActiveApifyAccount(it) },
                 )
                 var updatedCount = 0
+                var foundEmailsCount = 0
                 enriched.leads.forEach { lead ->
-                    if (lead.id.isNotBlank() && (lead.contactEmail.isNotBlank() || lead.careerUrl.isNotBlank())) {
+                    if (lead.id.isNotBlank() && !lead.manualContactEdited) {
                         val nextHistory = KanbanCsvExporter.appendHistory(
                             existing = lead.stageHistory,
                             stage = lead.kanbanStage,
                             status = lead.statusEnum,
-                            detail = if (lead.contactEmail.isNotBlank()) "Email found: ${lead.contactEmail}" else "Career link found",
+                            detail = when {
+                                lead.contactEmail.isNotBlank() -> "Email found (${lead.emailSourceEnum.label}): ${lead.contactEmail}"
+                                lead.careerUrl.isNotBlank() -> "Career link updated"
+                                else -> "Checked (${lead.discoveryFailureReason.ifBlank { "no email found" }})"
+                            },
                         )
                         val fields = mutableMapOf<String, Any>(
                             "contactEmail" to lead.contactEmail,
                             "careerUrl" to lead.careerUrl,
+                            "companyWebsite" to lead.companyWebsite,
                             "emailSource" to lead.emailSource,
+                            "emailSourceUrl" to lead.emailSourceUrl,
+                            "emailConfidenceScore" to lead.emailConfidenceScore,
+                            "emailValidationStatus" to lead.emailValidationStatus,
+                            "lastEmailCheckedAtMs" to lead.lastEmailCheckedAtMs,
+                            "discoveryFailed" to lead.discoveryFailed,
+                            "discoveryFailureReason" to lead.discoveryFailureReason,
                             "status" to lead.status,
                             "stageHistory" to nextHistory,
                         )
                         repository.updateLeadFields(lead.id, fields)
                         updatedCount++
+                        if (lead.contactEmail.isNotBlank()) foundEmailsCount++
                     }
                 }
                 enriched.updatedCaches.forEach { c ->
@@ -1043,11 +1168,81 @@ class RelayDeskViewModel(
                         contactEmail = c.contactEmail,
                         careerUrl = c.careerUrl,
                         emailSource = EmailDiscoverySource.fromRaw(c.emailSource),
+                        companyDomain = c.companyDomain,
+                        emailSourceUrl = c.emailSourceUrl,
+                        confidenceScore = c.confidenceScore,
+                        validationStatus = c.validationStatus,
+                        searchFailed = c.searchFailed,
+                        failureReason = c.failureReason,
+                        lastCheckedAtMs = c.lastCheckedAtMs,
+                        expiresAtMs = c.expiresAtMs,
+                        failedAttempts = c.failedAttempts,
                     )
                 }
+                savePendingResumeIds(emptySet())
                 _lastCreditSummary.value = enriched.creditSummary
-                postSuccess("Updated $updatedCount leads · ${enriched.creditSummary.googleLookupsUsed}/${enriched.creditSummary.googleLookupCap} Google lookups used.")
+                postSuccess("Checked $updatedCount leads · $foundEmailsCount emails ready · ${enriched.creditSummary.googleLookupsUsed}/${enriched.creditSummary.googleLookupCap} lookups used.")
+            } catch (ce: CancellationException) {
+                throw ce
             } finally {
+                _isDiscoveryRunning.value = false
+                _isCampaignRunning.value = false
+                _campaignProgressLabel.value = ""
+            }
+        }
+    }
+
+    /**
+     * Phase 8: Reprocesses the latest saved Apify dataset through the upgraded multi-field parser
+     * WITHOUT scraping Apify again or duplicating existing leads.
+     */
+    fun reprocessLatestDatasetWithoutScraping(source: JobSourcePlatform = _campaignForm.value.source) {
+        val accounts = secretBundle.value.apifyAccounts
+        val actorId = resolveActorIdFor(source, preferences.value)
+        viewModelScope.launch {
+            _isCampaignRunning.value = true
+            _isDiscoveryRunning.value = true
+            _campaignProgressLabel.value = "Reprocessing saved ${source.badgeLabel} dataset (no re-scrape)..."
+            try {
+                val res = apifyService.loadLatestActorRun(accounts, actorId).getOrElse { err ->
+                    postError(err.toFriendlyMessage("Could not load saved Apify dataset."))
+                    return@launch
+                }
+                val parsed = res.items.map { contactDiscovery.parseRawApifyItem(it, source, res.runId) }
+                val existingByFp = leads.value.associateBy { ScrapeCursorStore.extractLeadFingerprint(it) }
+                var updatedExisting = 0
+                var addedNew = 0
+                parsed.forEach { fresh ->
+                    val fp = ScrapeCursorStore.extractLeadFingerprint(fresh)
+                    val existing = if (fp.isNotBlank()) existingByFp[fp] else null
+                    if (existing != null && existing.id.isNotBlank()) {
+                        if (!existing.manualContactEdited && existing.contactEmail.isBlank() && fresh.contactEmail.isNotBlank()) {
+                            repository.updateLeadFields(
+                                existing.id,
+                                mapOf(
+                                    "contactEmail" to fresh.contactEmail,
+                                    "emailSource" to fresh.emailSource,
+                                    "emailSourceUrl" to fresh.emailSourceUrl,
+                                    "emailConfidenceScore" to fresh.emailConfidenceScore,
+                                    "emailValidationStatus" to fresh.emailValidationStatus,
+                                    "companyWebsite" to existing.companyWebsite.ifBlank { fresh.companyWebsite },
+                                    "careerUrl" to existing.careerUrl.ifBlank { fresh.careerUrl },
+                                    "lastEmailCheckedAtMs" to System.currentTimeMillis(),
+                                    "discoveryFailed" to false,
+                                    "discoveryFailureReason" to "",
+                                    "status" to LeadStatus.READY.name,
+                                )
+                            )
+                            updatedExisting++
+                        }
+                    } else if (fresh.jobTitle.isNotBlank()) {
+                        repository.addLead(fresh)
+                        addedNew++
+                    }
+                }
+                postSuccess("Reprocessed ${parsed.size} dataset items: updated $updatedExisting existing leads with newly extracted emails, added $addedNew new (0 scrape credits).")
+            } finally {
+                _isDiscoveryRunning.value = false
                 _isCampaignRunning.value = false
                 _campaignProgressLabel.value = ""
             }
@@ -1069,6 +1264,45 @@ class RelayDeskViewModel(
             }.onFailure { err ->
                 postError(err.toFriendlyMessage("Could not update company name."))
             }
+        }
+    }
+
+    /**
+     * Allows editing a lead's recruitment email/company/website manually and protects it from automated overwrites.
+     */
+    fun updateLeadManualContact(leadId: String, email: String, companyName: String, website: String) {
+        val cleanEmail = email.trim().lowercase()
+        val cleanCompany = companyName.trim()
+        val cleanWebsite = website.trim()
+        if (cleanEmail.isNotBlank()) {
+            val check = com.example.engine.EmailExtractorAndRanker.validateEmailSyntaxAndDomain(cleanEmail)
+            if (!check.syntaxValid) {
+                postError("Enter a valid recruitment email address.")
+                return
+            }
+        }
+        viewModelScope.launch {
+            val fields = mutableMapOf<String, Any>(
+                "manualContactEdited" to true,
+                "lastEmailCheckedAtMs" to System.currentTimeMillis(),
+            )
+            if (cleanCompany.isNotBlank()) {
+                fields["companyName"] = cleanCompany.take(200)
+                fields["normalizedCompany"] = ApifyNormalizer.normalizeCompanyName(cleanCompany).take(200)
+            }
+            if (cleanWebsite.isNotBlank()) fields["companyWebsite"] = cleanWebsite.take(450)
+            if (cleanEmail.isNotBlank()) {
+                fields["contactEmail"] = cleanEmail.take(240)
+                fields["emailSource"] = EmailDiscoverySource.MANUAL.name
+                fields["emailValidationStatus"] = com.example.engine.EmailValidationStatus.UNVERIFIED.name
+                fields["emailConfidenceScore"] = 100
+                fields["discoveryFailed"] = false
+                fields["discoveryFailureReason"] = ""
+                fields["status"] = LeadStatus.READY.name
+            }
+            repository.updateLeadFields(leadId, fields)
+                .onSuccess { postSuccess("Saved manual contact (protected from automated overwrite).") }
+                .onFailure { err -> postError(err.toFriendlyMessage("Could not update contact.")) }
         }
     }
 

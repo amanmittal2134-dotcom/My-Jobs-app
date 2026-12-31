@@ -621,6 +621,9 @@ private fun LeadsTabHost(
     val campaignForm by viewModel.campaignForm.collectAsStateWithLifecycle()
     val isCampaignRunning by viewModel.isCampaignRunning.collectAsStateWithLifecycle()
     val isAiBusy by viewModel.isAiBusy.collectAsStateWithLifecycle()
+    val discoveryProgress by viewModel.discoveryProgress.collectAsStateWithLifecycle()
+    val isDiscoveryRunning by viewModel.isDiscoveryRunning.collectAsStateWithLifecycle()
+    val pendingResumeLeadIds by viewModel.pendingResumeLeadIds.collectAsStateWithLifecycle()
     val defaultResume = remember(resumes, preferences.defaultResumeId) { viewModel.getDefaultResume() }
 
     LeadsScreen(
@@ -631,10 +634,21 @@ private fun LeadsTabHost(
         campaignForm = campaignForm,
         isBusy = isCampaignRunning,
         isAiBusy = isAiBusy,
+        discoveryProgress = discoveryProgress,
+        isDiscoveryRunning = isDiscoveryRunning,
+        pendingResumeCount = pendingResumeLeadIds.size,
         onToggleQueuePause = viewModel::toggleQueuePauseResume,
         onLaunchBoardScrape = viewModel::launchQuickBoardScrape,
         onDirectCompanyLookup = viewModel::runDirectCompanyLookup,
-        onFindMissingEmails = viewModel::findMissingEmailsForExistingLeads,
+        onFindMissingEmails = { retryFailed, refreshExpired, targetIds ->
+            viewModel.findMissingEmailsForExistingLeads(retryFailed, refreshExpired, targetIds)
+        },
+        onCancelDiscovery = viewModel::cancelEmailDiscovery,
+        onResumeDiscovery = viewModel::resumeEmailDiscovery,
+        onRetrySingleLead = viewModel::retrySingleLeadDiscovery,
+        onReprocessDataset = { viewModel.reprocessLatestDatasetWithoutScraping() },
+        onUpdateDiscoveryMode = { mode -> viewModel.updateCampaignForm { it.copy(discoveryMode = mode) } },
+        onUpdateManualContact = viewModel::updateLeadManualContact,
         onLoadLatestRun = { viewModel.loadLatestApifyRun() },
         onClearLeads = viewModel::clearAllLeads,
         onUpdateCompanyName = viewModel::updateLeadCompanyName,
